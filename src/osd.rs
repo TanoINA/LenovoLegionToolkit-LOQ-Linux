@@ -5,7 +5,7 @@
 //! private `0600` Unix socket and automatic fallback to `notify-send` on compositors without layer-shell.
 
 use std::env;
-use std::fs::{self, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -111,6 +111,30 @@ pub fn osd_socket_path() -> PathBuf {
     base.join(format!("llt-loq-osd-{uid}.sock"))
 }
 
+fn osd_lock_path() -> PathBuf {
+    // SAFETY: getuid() is always safe to call.
+    let uid = unsafe { libc::getuid() };
+    let base = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join(format!("llt-loq-osd-{uid}.lock"))
+}
+
+fn try_acquire_osd_lock(lock_path: &Path) -> Option<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    let _ = fs::set_permissions(lock_path, Permissions::from_mode(0o600));
+    // SAFETY: `file` is a valid open descriptor; non-blocking exclusive flock serializes OSD instances.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 { Some(file) } else { None }
+}
+
 fn try_update_live_osd(sock: &Path, json: &str) -> bool {
     if let Ok(mut stream) = UnixStream::connect(sock) {
         let _ = stream.write_all(json.as_bytes());
@@ -120,7 +144,8 @@ fn try_update_live_osd(sock: &Path, json: &str) -> bool {
 }
 
 /// Non-blocking trigger called from daemon, GUI, or CLI.
-/// Updates an existing OSD popup in-place if open, otherwise spawns `llt-loq-daemon --osd`.
+/// Updates an existing OSD popup in-place if open, otherwise spawns `llt-loq-daemon --osd`
+/// and reaps the child in a background thread so long-running callers never accumulate zombies.
 pub fn trigger_osd(notif: &OsdNotification) {
     let Ok(json) = serde_json::to_string(notif) else {
         return;
@@ -141,32 +166,40 @@ pub fn trigger_osd(notif: &OsdNotification) {
         PathBuf::from("llt-loq-daemon")
     };
 
-    if Command::new(exe)
+    match Command::new(exe)
         .args(["--osd", &json])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .is_err()
     {
-        let icon = home_dir().join(".local/share/llt-loq/assets/logo.png");
-        send_desktop_notification("Lenovo Legion Toolkit", &notif.text, Some(&icon));
+        Ok(mut child) => {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(_) => {
+            let icon = home_dir().join(".local/share/llt-loq/assets/logo.png");
+            send_desktop_notification("Lenovo Legion Toolkit", &notif.text, Some(&icon));
+        }
     }
 }
 
-fn load_font_bytes() -> Vec<u8> {
-    const SYSTEM_CANDIDATES: [&str; 4] = [
+fn load_font_bytes() -> Option<Vec<u8>> {
+    const SYSTEM_CANDIDATES: [&str; 6] = [
         "/usr/share/fonts/google-noto/NotoSans-Medium.ttf",
         "/usr/share/fonts/noto/NotoSans-Medium.ttf",
         "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/cantarell/Cantarell-Regular.otf",
     ];
     for p in SYSTEM_CANDIDATES {
         if let Ok(bytes) = fs::read(p) {
-            return bytes;
+            return Some(bytes);
         }
     }
-    epaint_default_fonts::UBUNTU_LIGHT.to_vec()
+    None
 }
 
 fn blend_pixel(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
@@ -598,9 +631,9 @@ fn spawn_osd_update_listener(sock: PathBuf) -> Option<Receiver<OsdNotification>>
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let mut s = conn;
             let mut buf = String::new();
-            if s.read_to_string(&mut buf).is_ok()
+            // Cap read at 4 KiB to defend against malformed payloads.
+            if conn.take(4096).read_to_string(&mut buf).is_ok()
                 && let Ok(notif) = serde_json::from_str::<OsdNotification>(buf.trim())
             {
                 let _ = tx.send(notif);
@@ -611,15 +644,35 @@ fn spawn_osd_update_listener(sock: PathBuf) -> Option<Receiver<OsdNotification>>
 }
 
 /// Runs the Wayland Layer-Shell overlay until auto-close timeout expires.
-/// Falls back to `notify-send` if Wayland or `zwlr_layer_shell_v1` is unavailable.
+/// Serializes startup via `flock` so rapid back-to-back events (e.g. AC + Hz) update one overlay
+/// in-place instead of stacking two surfaces. Falls back to `notify-send` if layer-shell is absent.
 pub fn run_osd_overlay(initial: OsdNotification) {
-    if run_osd_wayland(&initial).is_err() {
+    let sock = osd_socket_path();
+    let lock_path = osd_lock_path();
+    let Some(_lock_guard) = try_acquire_osd_lock(&lock_path) else {
+        // Another OSD instance is starting up or active; forward our payload to it once its socket binds.
+        if let Ok(json) = serde_json::to_string(&initial) {
+            for _ in 0..15 {
+                if try_update_live_osd(&sock, &json) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        return;
+    };
+
+    // Bind the update socket immediately while holding the flock so concurrent callers find it right away.
+    let update_rx = spawn_osd_update_listener(sock.clone());
+    if run_osd_wayland(&initial, update_rx.as_ref()).is_err() {
         let icon = home_dir().join(".local/share/llt-loq/assets/logo.png");
         send_desktop_notification("Lenovo Legion Toolkit", &initial.text, Some(&icon));
     }
+    let _ = fs::remove_file(&sock);
 }
 
-fn run_osd_wayland(initial: &OsdNotification) -> Result<(), String> {
+fn run_osd_wayland(initial: &OsdNotification, update_rx: Option<&Receiver<OsdNotification>>) -> Result<(), String> {
+    let font_bytes = load_font_bytes().ok_or_else(|| "no system font available".to_owned())?;
     let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
     let (globals, mut event_queue) = registry_queue_init(&conn).map_err(|e| e.to_string())?;
     let qh = event_queue.handle();
@@ -628,7 +681,6 @@ fn run_osd_wayland(initial: &OsdNotification) -> Result<(), String> {
     let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| e.to_string())?;
     let shm = Shm::bind(&globals, &qh).map_err(|e| e.to_string())?;
 
-    let font_bytes = load_font_bytes();
     let (w, h, pixels) = render_osd_card(initial, &font_bytes);
 
     let surface = compositor.create_surface(&qh);
@@ -660,8 +712,6 @@ fn run_osd_wayland(initial: &OsdNotification) -> Result<(), String> {
         pixels,
     };
 
-    let sock = osd_socket_path();
-    let update_rx = spawn_osd_update_listener(sock.clone());
     let mut deadline = Instant::now() + Duration::from_millis(u64::from(initial.duration_ms));
 
     while !app.closed && Instant::now() < deadline {
@@ -685,7 +735,7 @@ fn run_osd_wayland(initial: &OsdNotification) -> Result<(), String> {
             thread::sleep(Duration::from_millis(20));
         }
 
-        if let Some(ref rx) = update_rx {
+        if let Some(rx) = update_rx {
             let mut latest = None;
             while let Ok(next) = rx.try_recv() {
                 latest = Some(next);
@@ -698,18 +748,19 @@ fn run_osd_wayland(initial: &OsdNotification) -> Result<(), String> {
         }
     }
 
-    let _ = fs::remove_file(&sock);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn renders_osd_card_with_opaque_body_and_accent_color() {
         let notif = OsdNotification::new(OsdKind::PowerPerformance, "Performance", OsdPosition::BottomCenter, 2000);
-        let (w, h, px) = render_osd_card(&notif, epaint_default_fonts::UBUNTU_LIGHT);
+        let font = load_font_bytes().unwrap_or_default();
+        let (w, h, px) = render_osd_card(&notif, &font);
         assert!(w >= 230 && h == 86);
         assert_eq!(px.len(), (w * h * 4) as usize);
         // Center pixel inside card must be non-transparent
@@ -726,5 +777,27 @@ mod tests {
         assert_eq!(OsdKind::from_power_mode("performance"), OsdKind::PowerPerformance);
         assert_eq!(OsdKind::from_power_mode("max-power"), OsdKind::PowerExtreme);
         assert_eq!(OsdKind::from_power_mode("custom"), OsdKind::PowerCustom);
+    }
+
+    #[test]
+    fn osd_socket_updates_in_place_and_sets_0600_and_flock_excludes_second_instance() {
+        let dir = tempdir().expect("tempdir");
+        let lock = dir.path().join("osd.lock");
+        let sock = dir.path().join("osd.sock");
+
+        let g1 = try_acquire_osd_lock(&lock).expect("first lock");
+        assert!(try_acquire_osd_lock(&lock).is_none());
+
+        let rx = spawn_osd_update_listener(sock.clone()).expect("listener");
+        let mode = fs::metadata(&sock).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let payload = OsdNotification::new(OsdKind::PowerQuiet, "Quiet", OsdPosition::TopRight, 1200);
+        let json = serde_json::to_string(&payload).expect("json");
+        assert!(try_update_live_osd(&sock, &json));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("recv"), payload);
+
+        drop(g1);
+        assert!(try_acquire_osd_lock(&lock).is_some());
     }
 }

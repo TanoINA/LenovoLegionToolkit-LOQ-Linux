@@ -198,6 +198,34 @@ impl BatteryInfo {
     }
 }
 
+static AC_ONLINE_PATH_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static NVIDIA_PCI_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static NVIDIA_RTD3_CACHE: OnceLock<String> = OnceLock::new();
+
+/// Fast single-file AC adapter check for background daemon polling (avoids 10+ battery sysfs reads).
+pub fn read_ac_online(paths: &SysfsPaths) -> bool {
+    if paths.root == Path::new("/") {
+        let cached = AC_ONLINE_PATH_CACHE.get_or_init(|| find_ac_online_path(paths));
+        return cached.as_ref().and_then(|p| read_int(p)) == Some(1);
+    }
+    find_ac_online_path(paths)
+        .as_ref()
+        .and_then(|p| read_int(p))
+        == Some(1)
+}
+
+fn find_ac_online_path(paths: &SysfsPaths) -> Option<PathBuf> {
+    let entries = fs::read_dir(paths.power_supply()).ok()?;
+    let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    dirs.sort();
+    for entry in dirs {
+        if read_text(&entry.join("type")).as_deref() == Some("Mains") {
+            return Some(entry.join("online"));
+        }
+    }
+    None
+}
+
 pub fn read_battery(paths: &SysfsPaths) -> BatteryInfo {
     let mut bat_dir: Option<PathBuf> = None;
     let mut ac_online = false;
@@ -640,18 +668,19 @@ pub fn is_process_running(paths: &SysfsPaths, query: &str) -> bool {
 }
 
 pub fn read_active_wifi_ssid() -> Option<String> {
+    // Query active device connections directly without triggering a Wi-Fi scan list lookup.
     let out = Command::new("nmcli")
-        .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+        .args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev"])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(ssid) = line.strip_prefix("yes:")
-            && !ssid.is_empty()
+        if let Some(rest) = line.strip_prefix("wifi:connected:")
+            && !rest.is_empty()
         {
-            return Some(ssid.to_owned());
+            return Some(rest.to_owned());
         }
     }
     None
@@ -776,6 +805,15 @@ impl Default for GpuInfo {
 }
 
 pub fn read_nvidia_rtd3_status(paths: &SysfsPaths) -> String {
+    if paths.root == Path::new("/") {
+        return NVIDIA_RTD3_CACHE
+            .get_or_init(|| read_nvidia_rtd3_uncached(paths))
+            .clone();
+    }
+    read_nvidia_rtd3_uncached(paths)
+}
+
+fn read_nvidia_rtd3_uncached(paths: &SysfsPaths) -> String {
     let gpus_dir = paths.proc().join("driver/nvidia/gpus");
     if let Ok(entries) = fs::read_dir(gpus_dir) {
         let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
@@ -794,6 +832,15 @@ pub fn read_nvidia_rtd3_status(paths: &SysfsPaths) -> String {
 }
 
 pub fn find_nvidia_pci_dir(paths: &SysfsPaths) -> Option<PathBuf> {
+    if paths.root == Path::new("/") {
+        return NVIDIA_PCI_CACHE
+            .get_or_init(|| find_nvidia_pci_dir_uncached(paths))
+            .clone();
+    }
+    find_nvidia_pci_dir_uncached(paths)
+}
+
+fn find_nvidia_pci_dir_uncached(paths: &SysfsPaths) -> Option<PathBuf> {
     let entries = fs::read_dir(paths.pci_devices()).ok()?;
     let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
     dirs.sort();
@@ -873,6 +920,12 @@ pub fn parse_gpu_processes(compute_csv: &str, pmon_out: &str) -> Vec<GpuProcess>
 }
 
 pub fn read_gpu_info(paths: &SysfsPaths) -> GpuInfo {
+    read_gpu_info_ex(paths, true)
+}
+
+/// Polls NVIDIA telemetry without waking D3cold. Passing `include_pmon = false` skips the
+/// ~67ms `nvidia-smi pmon -c 1` subprocess on lightweight periodic GUI refreshes.
+pub fn read_gpu_info_ex(paths: &SysfsPaths, include_pmon: bool) -> GpuInfo {
     if let Some(pci_dir) = find_nvidia_pci_dir(paths)
         && read_text(&pci_dir.join("power/runtime_status")).as_deref() == Some("suspended")
     {
@@ -907,21 +960,29 @@ pub fn read_gpu_info(paths: &SysfsPaths) -> GpuInfo {
     let to_u32 = |s: &str| s.parse::<f64>().ok().map(|v| v.round() as u32);
     let to_f64 = |s: &str| s.parse::<f64>().ok().map(|v| (v * 10.0).round() / 10.0);
 
-    let comp_csv = Command::new("nvidia-smi")
-        .args(["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let comp_csv = if include_pmon {
+        Command::new("nvidia-smi")
+            .args(["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
-    let pmon_out = Command::new("nvidia-smi")
-        .args(["pmon", "-c", "1"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let pmon_out = if include_pmon {
+        Command::new("nvidia-smi")
+            .args(["pmon", "-c", "1"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     GpuInfo {
         state: GpuState::Active,
@@ -934,7 +995,11 @@ pub fn read_gpu_info(paths: &SysfsPaths) -> GpuInfo {
         clock_mhz: to_u32(parts[6]),
         max_clock_mhz: to_u32(parts[7]),
         pstate: parts[8].to_owned(),
-        process_entries: parse_gpu_processes(&comp_csv, &pmon_out),
+        process_entries: if include_pmon {
+            parse_gpu_processes(&comp_csv, &pmon_out)
+        } else {
+            Vec::new()
+        },
         rtd3_status: read_nvidia_rtd3_status(paths),
     }
 }

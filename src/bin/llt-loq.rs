@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,8 +27,8 @@ use llt_loq::hardware::{
     BatteryInfo, DisplayInfo, DisplayMode, FanCurvePoint, GPU_WORKING_MODES, GpuInfo, GpuState,
     HardwareToggles, MachineInfo, POWER_MODES, SysfsPaths, SystemMetrics, WmiLimit,
     gpu_mode_label, kill_dgpu_processes, power_mode_label, read_battery, read_brightness_percent,
-    read_display_info, read_fan_curve, read_fan_fullspeed, read_gpu_info, read_gpu_working_mode,
-    read_machine_info, read_mic_muted, read_power_mode, read_speaker_state, read_system_metrics,
+    read_display_info, read_fan_curve, read_fan_fullspeed, read_gpu_info_ex,
+    read_gpu_working_mode, read_machine_info, read_mic_muted, read_power_mode, read_speaker_state, read_system_metrics,
     read_toggles, read_wmi_limits, reset_fan_curve_defaults, set_battery_mode,
     set_brightness_percent, set_custom_limits, set_display_scale, set_fan_curve,
     set_fan_fullspeed, set_gpu_working_mode, set_mic_muted, set_power_mode,
@@ -82,9 +82,18 @@ impl Page {
 }
 
 static STOP_SUPERVISOR: AtomicBool = AtomicBool::new(false);
+static SUPERVISOR_SIG_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_supervisor_signal(_sig: libc::c_int) {
     STOP_SUPERVISOR.store(true, Ordering::SeqCst);
+    let fd = SUPERVISOR_SIG_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = [1u8];
+        // SAFETY: writing 1 byte to a non-blocking pipe fd is POSIX async-signal-safe.
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,6 +352,20 @@ fn decode_logo() -> Option<(Vec<u8>, u32, u32, Vec<u8>)> {
     Some((rgba, w, h, argb))
 }
 
+struct StartupBundle {
+    display: Option<DisplayInfo>,
+    mic_muted: Option<bool>,
+    speaker: Option<(u8, bool)>,
+    daemon_status: String,
+    rgb_status: String,
+    rgb_dev: Option<PathBuf>,
+    rgb_brightness: Option<u8>,
+    rgb_profile: Option<u8>,
+    rgb_zones: BTreeMap<u16, [u8; 3]>,
+}
+
+type ActionTask = (Box<dyn FnOnce() -> ActionOutcome + Send>, egui::Context);
+
 struct LltApp {
     paths: SysfsPaths,
     settings: Settings,
@@ -369,13 +392,17 @@ struct LltApp {
     on_battery_since: Option<Instant>,
 
     gpu: GpuInfo,
-    gpu_rx: Receiver<GpuInfo>,
-    gpu_tx: Sender<GpuInfo>,
+    gpu_rx: Receiver<(GpuInfo, bool)>,
+    gpu_tx: Sender<(GpuInfo, bool)>,
     gpu_polling: bool,
+    gpu_poll_tick: u32,
     show_dgpu_modal: bool,
 
+    init_rx: Receiver<StartupBundle>,
+    init_tx: Sender<StartupBundle>,
+
     action_rx: Receiver<ActionOutcome>,
-    action_tx: Sender<ActionOutcome>,
+    action_req_tx: Sender<ActionTask>,
 
     autostart: AutostartMode,
     daemon_status: String,
@@ -400,6 +427,9 @@ struct LltApp {
     rgb_colors: Vec<[u8; 3]>,
     rgb_layers: Vec<SpectrumEffectLayer>,
     rgb_zone_colors: BTreeMap<u16, [u8; 3]>,
+    rgb_rx: Receiver<BTreeMap<u16, [u8; 3]>>,
+    rgb_tx: Sender<BTreeMap<u16, [u8; 3]>>,
+    rgb_polling: bool,
     rgb_selected: BTreeSet<u16>,
     rgb_drag_state: Option<bool>,
     last_rgb_poll: Instant,
@@ -422,7 +452,18 @@ impl LltApp {
         let settings = Settings::load(None);
         let machine = read_machine_info(&paths);
         let (gpu_tx, gpu_rx) = mpsc::channel();
+        let (init_tx, init_rx) = mpsc::channel();
+        let (rgb_tx, rgb_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
+        let (action_req_tx, action_req_rx) = mpsc::channel::<ActionTask>();
+        // Single FIFO worker thread guarantees rapid UI clicks execute strictly in click order.
+        thread::spawn(move || {
+            for (work, ctx) in action_req_rx {
+                let outcome = work();
+                let _ = action_tx.send(outcome);
+                ctx.request_repaint();
+            }
+        });
         let rgb_selected: BTreeSet<u16> = ZONE_24_KEYCODES.into_iter().collect();
 
         Self {
@@ -452,9 +493,12 @@ impl LltApp {
             gpu_rx,
             gpu_tx,
             gpu_polling: false,
+            gpu_poll_tick: 0,
             show_dgpu_modal: false,
+            init_rx,
+            init_tx,
             action_rx,
-            action_tx,
+            action_req_tx,
             autostart: get_autostart_mode(None),
             daemon_status: "checking...".to_owned(),
             rule_name: String::new(),
@@ -477,6 +521,9 @@ impl LltApp {
             rgb_colors: vec![[76, 194, 255]],
             rgb_layers: Vec::new(),
             rgb_zone_colors: BTreeMap::new(),
+            rgb_rx,
+            rgb_tx,
+            rgb_polling: false,
             rgb_selected,
             rgb_drag_state: None,
             last_rgb_poll: Instant::now(),
@@ -500,13 +547,7 @@ impl LltApp {
     ) {
         self.status_ok = true;
         self.status_text = pending_msg.to_owned();
-        let tx = self.action_tx.clone();
-        let ctx_c = ctx.clone();
-        thread::spawn(move || {
-            let outcome = work();
-            let _ = tx.send(outcome);
-            ctx_c.request_repaint();
-        });
+        let _ = self.action_req_tx.send((Box::new(work), ctx.clone()));
     }
 
     fn set_status(&mut self, msg: impl Into<String>, ok: bool) {
@@ -526,17 +567,54 @@ impl LltApp {
     }
 
     fn refresh_all(&mut self, ctx: &egui::Context) {
-        self.refresh_telemetry(ctx);
-        self.display = read_display_info();
-        self.refresh_audio();
+        // Fast sysfs reads run inline; slow subprocess/HID probes run off the UI thread so Frame 1 is instant.
+        self.refresh_telemetry(ctx, true);
         self.brightness_pct = read_brightness_percent(&self.paths);
         self.refresh_custom_page();
-        self.refresh_rgb_status();
-        self.refresh_daemon_status();
         self.autostart = get_autostart_mode(None);
+
+        let tx = self.init_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let display = read_display_info();
+            let mic_muted = read_mic_muted();
+            let speaker = read_speaker_state();
+            let daemon_status = Command::new("systemctl")
+                .args(["--user", "is-active", "llt-loq-daemon.service"])
+                .output()
+                .ok()
+                .map(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                    if s.is_empty() { "inactive".to_owned() } else { s }
+                })
+                .unwrap_or_else(|| "unknown".to_owned());
+            let st = find_spectrum_hidraw();
+            let rgb_dev = st.hidraw_path.filter(|_| st.readable_writable);
+            let (rgb_brightness, rgb_profile, rgb_zones) = if let Some(ref dev) = rgb_dev {
+                (
+                    get_brightness(dev).ok().map(|b| b.min(9)),
+                    get_profile(dev).ok(),
+                    get_zone_states(dev).unwrap_or_default(),
+                )
+            } else {
+                (None, None, BTreeMap::new())
+            };
+            let _ = tx.send(StartupBundle {
+                display,
+                mic_muted,
+                speaker,
+                daemon_status,
+                rgb_status: st.reason,
+                rgb_dev,
+                rgb_brightness,
+                rgb_profile,
+                rgb_zones,
+            });
+            ctx_c.request_repaint();
+        });
     }
 
-    fn refresh_telemetry(&mut self, ctx: &egui::Context) {
+    fn refresh_telemetry(&mut self, ctx: &egui::Context, force_pmon: bool) {
         self.last_poll = Instant::now();
         let (pm, _) = read_power_mode(&self.paths);
         self.power_mode = pm;
@@ -562,12 +640,15 @@ impl LltApp {
 
         if !self.gpu_polling {
             self.gpu_polling = true;
+            let include_pmon =
+                force_pmon || self.gpu_poll_tick % 4 == 0 || self.show_dgpu_modal;
+            self.gpu_poll_tick = self.gpu_poll_tick.wrapping_add(1);
             let tx = self.gpu_tx.clone();
             let paths = self.paths.clone();
             let ctx_clone = ctx.clone();
             thread::spawn(move || {
-                let info = read_gpu_info(&paths);
-                let _ = tx.send(info);
+                let info = read_gpu_info_ex(&paths, include_pmon);
+                let _ = tx.send((info, include_pmon));
                 ctx_clone.request_repaint();
             });
         }
@@ -593,6 +674,23 @@ impl LltApp {
         }
         self.fan_curve = read_fan_curve(&self.paths);
         self.max_fan = read_fan_fullspeed(&self.paths);
+    }
+
+    fn poll_rgb_zones_async(&mut self, ctx: &egui::Context) {
+        if self.rgb_polling || self.rgb_brightness == 0 {
+            return;
+        }
+        let Some(dev) = self.rgb_dev.clone() else {
+            return;
+        };
+        self.rgb_polling = true;
+        let tx = self.rgb_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let zones = get_zone_states(&dev).unwrap_or_default();
+            let _ = tx.send(zones);
+            ctx_c.request_repaint();
+        });
     }
 
     fn poll_rgb_zones_now(&mut self) {
@@ -1030,6 +1128,7 @@ impl LltApp {
             }
             if trigger_info {
                 self.show_dgpu_modal = true;
+                self.refresh_telemetry(ctx, true);
             }
 
             cols[1].add_space(6.0);
@@ -2168,6 +2267,27 @@ impl eframe::App for LltApp {
             self.logo_tex = Some(ctx.load_texture("llt-logo", img, egui::TextureOptions::LINEAR));
         }
 
+        while let Ok(bundle) = self.init_rx.try_recv() {
+            self.display = bundle.display;
+            self.mic_muted = bundle.mic_muted;
+            if let Some((vol, muted)) = bundle.speaker {
+                self.speaker_vol = Some(vol.min(100));
+                self.speaker_muted = Some(muted);
+            }
+            self.daemon_status = bundle.daemon_status;
+            self.rgb_status = bundle.rgb_status;
+            self.rgb_dev = bundle.rgb_dev;
+            if let Some(b) = bundle.rgb_brightness {
+                self.rgb_brightness = b;
+            }
+            if let Some(p) = bundle.rgb_profile {
+                self.rgb_profile = p;
+            }
+            if !bundle.rgb_zones.is_empty() {
+                self.rgb_zone_colors = bundle.rgb_zones;
+            }
+        }
+
         while let Ok(outcome) = self.action_rx.try_recv() {
             if outcome.clear_wmi_dirty {
                 self.wmi_dirty.clear();
@@ -2188,12 +2308,22 @@ impl eframe::App for LltApp {
                 self.refresh_audio();
             }
             self.set_status(outcome.msg, outcome.ok);
-            self.refresh_telemetry(ctx);
+            self.refresh_telemetry(ctx, false);
         }
 
-        while let Ok(info) = self.gpu_rx.try_recv() {
+        while let Ok((mut info, included_pmon)) = self.gpu_rx.try_recv() {
+            if !included_pmon && info.state == GpuState::Active {
+                info.process_entries = std::mem::take(&mut self.gpu.process_entries);
+            }
             self.gpu = info;
             self.gpu_polling = false;
+        }
+
+        while let Ok(zones) = self.rgb_rx.try_recv() {
+            if !zones.is_empty() {
+                self.rgb_zone_colors = zones;
+            }
+            self.rgb_polling = false;
         }
 
         if !self.has_loaded {
@@ -2202,15 +2332,15 @@ impl eframe::App for LltApp {
         }
 
         if self.last_poll.elapsed() >= Duration::from_millis(2500) {
-            self.refresh_telemetry(ctx);
+            self.refresh_telemetry(ctx, false);
         }
-        if self.page == Page::Keyboard && self.last_rgb_poll.elapsed() >= Duration::from_millis(150) {
+        if self.page == Page::Keyboard && self.last_rgb_poll.elapsed() >= Duration::from_millis(250) {
             self.last_rgb_poll = Instant::now();
-            self.poll_rgb_zones_now();
+            self.poll_rgb_zones_async(ctx);
         }
 
-        let next_wakeup = if self.page == Page::Keyboard && self.rgb_dev.is_some() {
-            Duration::from_millis(150)
+        let next_wakeup = if self.page == Page::Keyboard && self.rgb_dev.is_some() && self.rgb_brightness > 0 {
+            Duration::from_millis(250)
         } else {
             Duration::from_millis(2500)
         };
@@ -2320,18 +2450,41 @@ fn run_window(initial_page: Page) -> eframe::Result {
 }
 
 fn run_tray_supervisor(minimized: bool, initial_page: Option<&str>) {
-    // SAFETY: registering an async-signal-safe atomic store handler for SIGINT/SIGTERM.
-    unsafe {
-        libc::signal(libc::SIGINT, handle_supervisor_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_supervisor_signal as *const () as libc::sighandler_t);
-    }
-
     let sock = single_instance_socket_path();
     if try_notify_existing_instance(&sock, initial_page) {
         return;
     }
 
     let (tx, rx) = mpsc::channel();
+    // Self-pipe + blocking watcher thread wakes rx.recv() immediately on SIGINT/SIGTERM with 0 idle wakeups.
+    let mut sig_fds = [-1 as libc::c_int; 2];
+    // SAFETY: valid 2-int buffer for POSIX pipe2 with CLOEXEC + NONBLOCK.
+    let has_sig_pipe = unsafe { libc::pipe2(sig_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0;
+    if has_sig_pipe {
+        SUPERVISOR_SIG_FD.store(sig_fds[1], Ordering::SeqCst);
+        let sig_tx = tx.clone();
+        let read_fd = sig_fds[0];
+        thread::spawn(move || {
+            let mut pfd = libc::pollfd {
+                fd: read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: blocks cleanly in kernel until SIGINT/SIGTERM writes 1 byte to self-pipe.
+            unsafe {
+                let _ = libc::poll(&mut pfd, 1, -1);
+                libc::close(read_fd);
+            }
+            let _ = sig_tx.send(SupervisorCmd::Quit);
+        });
+    }
+
+    // SAFETY: registering an async-signal-safe atomic + self-pipe write handler for SIGINT/SIGTERM.
+    unsafe {
+        libc::signal(libc::SIGINT, handle_supervisor_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_supervisor_signal as *const () as libc::sighandler_t);
+    }
+
     let _ = spawn_single_instance_listener(sock.clone(), tx.clone());
 
     let tray_icon = match decode_logo() {
@@ -2365,19 +2518,40 @@ fn run_tray_supervisor(minimized: bool, initial_page: Option<&str>) {
             }
         }
 
-        match rx.recv_timeout(Duration::from_millis(120)) {
-            Ok(SupervisorCmd::Show(page_opt)) => {
-                stop_window_child(&mut window_child);
-                window_child = spawn_window_child(page_opt.as_deref());
+        // Block with 0 CPU wakeups while idle in tray; only poll 150ms while a child window is open.
+        let cmd = if window_child.is_some() {
+            match rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Ok(SupervisorCmd::Quit) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        } else {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            }
+        };
+
+        if let Some(c) = cmd {
+            match c {
+                SupervisorCmd::Show(page_opt) => {
+                    stop_window_child(&mut window_child);
+                    window_child = spawn_window_child(page_opt.as_deref());
+                }
+                SupervisorCmd::Quit => break,
+            }
         }
     }
 
     stop_window_child(&mut window_child);
     let _ = fs::remove_file(&sock);
+    if has_sig_pipe {
+        SUPERVISOR_SIG_FD.store(-1, Ordering::SeqCst);
+        // SAFETY: closing write end of our own self-pipe at exit.
+        unsafe {
+            libc::close(sig_fds[1]);
+        }
+    }
 }
 
 fn main() -> eframe::Result {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{RuleTrigger, Settings};
 use crate::hardware::{
-    HardwareToggles, SysfsPaths, is_process_running, power_mode_label, read_battery,
+    HardwareToggles, SysfsPaths, is_process_running, power_mode_label, read_ac_online,
     read_power_mode, read_toggles,
 };
 use crate::osd::OsdKind;
@@ -60,6 +60,8 @@ struct EngineState {
     last_power_apply: Option<Instant>,
     hz_retries_left: u8,
     active_rules: BTreeSet<String>,
+    cached_wifi_ssid: Option<String>,
+    wifi_poll_countdown: u8,
 }
 
 impl AutomationEngine {
@@ -75,15 +77,20 @@ impl AutomationEngine {
                 last_power_apply: None,
                 hz_retries_left: 0,
                 active_rules: BTreeSet::new(),
+                cached_wifi_ssid: None,
+                wifi_poll_countdown: 0,
             }),
         }
     }
 
     fn observe_toggles(&self, st: &mut EngineState, settings: &Settings) {
+        // Skip ~9ms of ACPI/WMI sysfs reads per daemon tick when OSD notifications are disabled.
+        if !settings.notify_power_mode {
+            st.last_toggles = None;
+            return;
+        }
         let cur = read_toggles(&self.paths);
-        if let Some(ref prev) = st.last_toggles
-            && settings.notify_power_mode
-        {
+        if let Some(ref prev) = st.last_toggles {
             for (name, p, c) in [
                 ("Fn Lock", prev.fn_lock, cur.fn_lock),
                 ("Touchpad", prev.touchpad, cur.touchpad),
@@ -138,8 +145,16 @@ impl AutomationEngine {
             .iter()
             .any(|r| r.enabled && matches!(r.trigger, RuleTrigger::WifiConnected(_)));
         let wifi_ssid = if needs_wifi {
-            (self.cb.read_wifi_ssid)()
+            // Throttle nmcli subprocesses to once every 5 ticks (~10s) when a Wi-Fi rule is active.
+            if st.wifi_poll_countdown == 0 {
+                st.cached_wifi_ssid = (self.cb.read_wifi_ssid)();
+                st.wifi_poll_countdown = 4;
+            } else {
+                st.wifi_poll_countdown -= 1;
+            }
+            st.cached_wifi_ssid.clone()
         } else {
+            st.wifi_poll_countdown = 0;
             None
         };
         let now_hhmm = (self.cb.now_hhmm)();
@@ -203,9 +218,9 @@ impl AutomationEngine {
             return Vec::new();
         };
         let settings = (self.cb.load_settings)();
-        let bat = read_battery(&self.paths);
+        let ac_online = read_ac_online(&self.paths);
         let (cur_mode, _) = read_power_mode(&self.paths);
-        let ac_changed = st.last_ac.is_none_or(|prev| prev != bat.ac_online);
+        let ac_changed = st.last_ac.is_none_or(|prev| prev != ac_online);
         let mut actions = Vec::new();
 
         if !settings.automation_enabled {
@@ -216,7 +231,7 @@ impl AutomationEngine {
 
         if !force && !ac_changed {
             if st.hz_retries_left > 0 && settings.persist_refresh_rate {
-                let target_hz = if bat.ac_online {
+                let target_hz = if ac_online {
                     settings.ac_refresh_rate_hz
                 } else {
                     settings.battery_refresh_rate_hz
@@ -230,14 +245,14 @@ impl AutomationEngine {
             }
             self.handle_mode_observation(&mut st, &cur_mode, &settings, false);
             self.observe_toggles(&mut st, &settings);
-            self.evaluate_custom_rules(&mut st, &settings, bat.ac_online, &mut actions);
+            self.evaluate_custom_rules(&mut st, &settings, ac_online, &mut actions);
             return actions;
         }
 
         let prev_ac = st.last_ac;
-        st.last_ac = Some(bat.ac_online);
-        if prev_ac.is_some_and(|p| p != bat.ac_online) && settings.notify_power_mode {
-            let (kind, text) = if bat.ac_online {
+        st.last_ac = Some(ac_online);
+        if prev_ac.is_some_and(|p| p != ac_online) && settings.notify_power_mode {
+            let (kind, text) = if ac_online {
                 (OsdKind::AcConnected, "AC Adapter Connected")
             } else {
                 (OsdKind::AcDisconnected, "AC Adapter Disconnected")
@@ -246,7 +261,7 @@ impl AutomationEngine {
         }
 
         if settings.persist_refresh_rate {
-            let target_hz = if bat.ac_online {
+            let target_hz = if ac_online {
                 settings.ac_refresh_rate_hz
             } else {
                 settings.battery_refresh_rate_hz
@@ -270,7 +285,7 @@ impl AutomationEngine {
                 .last_power_apply
                 .is_some_and(|prev| now.duration_since(prev) < self.debounce);
             if force || !debounced {
-                let target_mode = if bat.ac_online {
+                let target_mode = if ac_online {
                     settings.ac_power_mode.as_str()
                 } else {
                     settings.battery_power_mode.as_str()
@@ -301,7 +316,7 @@ impl AutomationEngine {
         }
 
         self.observe_toggles(&mut st, &settings);
-        self.evaluate_custom_rules(&mut st, &settings, bat.ac_online, &mut actions);
+        self.evaluate_custom_rules(&mut st, &settings, ac_online, &mut actions);
         actions
     }
 }
@@ -327,6 +342,10 @@ mod tests {
         fs::write(p.platform_profile(), "balanced\n").expect("w");
         fs::create_dir_all(p.proc().join("4242")).expect("mkdir");
         fs::write(p.proc().join("4242/comm"), "cyberpunk\n").expect("w");
+        fs::create_dir_all(p.ideapad()).expect("mkdir");
+        fs::write(p.ideapad().join("fn_lock"), "0\n").expect("w");
+        fs::create_dir_all(p.legion()).expect("mkdir");
+        fs::write(p.legion().join("touchpad"), "1\n").expect("w");
 
         let attempts = Arc::new(AtomicU32::new(0));
         let rule_bright = Arc::new(AtomicU32::new(0));
@@ -387,6 +406,14 @@ mod tests {
         );
         // Rule did not refire while process stayed running
         assert_eq!(rule_bright.load(Ordering::SeqCst), 90);
+
+        // Simulate AC unplug + Fn Lock toggle -> must emit AC & Toggle OSDs
+        fs::write(p.power_supply().join("ACAD/online"), "0\n").expect("w");
+        fs::write(p.ideapad().join("fn_lock"), "1\n").expect("w");
+        engine.apply_current_state("ac-poll", false);
+        let captured = notes.lock().expect("lock").clone();
+        assert!(captured.iter().any(|n| n == "AcDisconnected:AC Adapter Disconnected"));
+        assert!(captured.iter().any(|n| n == "ToggleOn:Fn Lock Enabled"));
 
         // Time window helper (normal + midnight wrap)
         assert!(in_time_window(2330, 2200, 600));

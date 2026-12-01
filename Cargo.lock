@@ -1487,7 +1487,6 @@ version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "eframe",
- "epaint_default_fonts",
  "image",
  "ksni",
  "libc",
