@@ -1,0 +1,27 @@
+[package]
+name = "llt-loq"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Pure Rust Lenovo Legion Toolkit (LOQ 15IRX10 Edition) for Linux"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+correctness = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

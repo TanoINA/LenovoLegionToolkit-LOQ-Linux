@@ -1,0 +1,1516 @@
+//! Hardware telemetry and control wrappers for Lenovo LOQ 15IRX10 on Linux.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+pub const HELPER_PATH: &str = "/usr/local/libexec/llt-loq-helper";
+
+pub const POWER_MODES: [&str; 5] = ["low-power", "balanced", "performance", "max-power", "custom"];
+
+pub fn power_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "low-power" => "Quiet",
+        "balanced" => "Balance",
+        "performance" => "Performance",
+        "max-power" => "Extreme",
+        "custom" => "Custom",
+        _ => "Unknown",
+    }
+}
+
+pub fn power_mode_wmi_id(mode: &str) -> Option<u8> {
+    match mode {
+        "low-power" => Some(1),
+        "balanced" => Some(2),
+        "performance" => Some(3),
+        "max-power" => Some(224),
+        "custom" => Some(255),
+        _ => None,
+    }
+}
+
+pub const GPU_WORKING_MODES: [(&str, &str); 4] = [
+    ("hybrid", "Hybrid"),
+    ("hybrid-igpu", "Hybrid-iGPU Only"),
+    ("hybrid-auto", "Hybrid-Auto"),
+    ("dgpu", "dGPU Only"),
+];
+
+pub fn gpu_mode_label(mode: &str) -> &'static str {
+    GPU_WORKING_MODES
+        .iter()
+        .find_map(|(k, v)| (*k == mode).then_some(*v))
+        .unwrap_or("Unknown")
+}
+
+pub const WMI_LIMIT_LABELS: [(&str, &str, &str); 11] = [
+    ("ppt_pl1_spl", "CPU Long Term (SPL)", "W"),
+    ("ppt_pl2_sppt", "CPU Short Term (SPPT)", "W"),
+    ("ppt_pl3_fppt", "CPU Peak (fPPT)", "W"),
+    ("ppt_pl1_tau", "CPU Boost Duration (Tau)", "s"),
+    ("ppt_cpu_cl", "CPU Cross Loading", "W"),
+    ("cpu_temp", "CPU Temp Limit", "C"),
+    ("gpu_nv_ctgp", "GPU Configurable TGP", "W"),
+    ("gpu_nv_ppab", "GPU Dynamic Boost (PPAB)", "W"),
+    ("gpu_nv_cpu_boost", "GPU-to-CPU Boost", "W"),
+    ("gpu_nv_ac_offset", "GPU AC Offset", "W"),
+    ("gpu_temp", "GPU Temp Limit", "C"),
+];
+
+pub const PROTECTED_GPU_PROCESSES: [&str; 12] = [
+    "kwin_wayland",
+    "kwin_x11",
+    "Xorg",
+    "Xwayland",
+    "plasmashell",
+    "sddm",
+    "sddm-helper",
+    "gnome-shell",
+    "sway",
+    "hyprland",
+    "systemd",
+    "dbus-daemon",
+];
+
+#[derive(Debug, Clone)]
+pub struct SysfsPaths {
+    pub root: PathBuf,
+}
+
+impl Default for SysfsPaths {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::from("/"),
+        }
+    }
+}
+
+impl SysfsPaths {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+    pub fn platform_profile(&self) -> PathBuf {
+        self.root.join("sys/firmware/acpi/platform_profile")
+    }
+    pub fn platform_profile_choices(&self) -> PathBuf {
+        self.root.join("sys/firmware/acpi/platform_profile_choices")
+    }
+    pub fn legion(&self) -> PathBuf {
+        self.root.join("sys/bus/platform/drivers/legion/legion")
+    }
+    pub fn ideapad(&self) -> PathBuf {
+        self.root.join("sys/bus/platform/drivers/ideapad_acpi/VPC2004:00")
+    }
+    pub fn wmi_other(&self) -> PathBuf {
+        let base = self.root.join("sys/class/firmware-attributes");
+        let exact = base.join("lenovo-wmi-other/attributes");
+        if exact.is_dir() {
+            return exact;
+        }
+        if let Ok(entries) = fs::read_dir(&base) {
+            let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+            dirs.sort();
+            for d in dirs {
+                if d.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("lenovo-wmi-other"))
+                {
+                    let attrs = d.join("attributes");
+                    if attrs.is_dir() {
+                        return attrs;
+                    }
+                }
+            }
+        }
+        exact
+    }
+    pub fn hwmon(&self) -> PathBuf {
+        self.root.join("sys/class/hwmon")
+    }
+    pub fn power_supply(&self) -> PathBuf {
+        self.root.join("sys/class/power_supply")
+    }
+    pub fn pci_devices(&self) -> PathBuf {
+        self.root.join("sys/bus/pci/devices")
+    }
+    pub fn dmi(&self) -> PathBuf {
+        self.root.join("sys/class/dmi/id")
+    }
+    pub fn proc(&self) -> PathBuf {
+        self.root.join("proc")
+    }
+    pub fn cpu0_freq(&self) -> PathBuf {
+        self.root.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+    }
+    pub fn backlight(&self) -> PathBuf {
+        self.root.join("sys/class/backlight")
+    }
+}
+
+pub fn read_text(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+}
+
+pub fn read_int(path: &Path) -> Option<i64> {
+    read_text(path)?.parse::<i64>().ok()
+}
+
+pub fn find_hwmon(name: &str, paths: &SysfsPaths) -> Option<PathBuf> {
+    let entries = fs::read_dir(paths.hwmon()).ok()?;
+    let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    dirs.sort();
+    dirs.into_iter()
+        .find(|d| read_text(&d.join("name")).as_deref() == Some(name))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BatteryInfo {
+    pub percent: Option<i64>,
+    pub status: String,
+    pub ac_online: bool,
+    pub power_w: Option<f64>,
+    pub voltage_v: Option<f64>,
+    pub energy_now_wh: Option<f64>,
+    pub energy_full_wh: Option<f64>,
+    pub energy_design_wh: Option<f64>,
+    pub health_percent: Option<f64>,
+    pub cycle_count: Option<i64>,
+    pub conservation_mode: bool,
+    pub rapid_charge: bool,
+}
+
+impl BatteryInfo {
+    pub const fn mode(&self) -> &'static str {
+        if self.conservation_mode {
+            "conservation"
+        } else if self.rapid_charge {
+            "rapid"
+        } else {
+            "normal"
+        }
+    }
+}
+
+pub fn read_battery(paths: &SysfsPaths) -> BatteryInfo {
+    let mut bat_dir: Option<PathBuf> = None;
+    let mut ac_online = false;
+
+    if let Ok(entries) = fs::read_dir(paths.power_supply()) {
+        let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        dirs.sort();
+        for entry in dirs {
+            match read_text(&entry.join("type")).as_deref() {
+                Some("Battery") if bat_dir.is_none() => bat_dir = Some(entry),
+                Some("Mains") if read_int(&entry.join("online")) == Some(1) => ac_online = true,
+                _ => {}
+            }
+        }
+    }
+
+    let e_now = bat_dir.as_ref().and_then(|d| read_int(&d.join("energy_now")));
+    let e_full = bat_dir.as_ref().and_then(|d| read_int(&d.join("energy_full")));
+    let e_design = bat_dir.as_ref().and_then(|d| read_int(&d.join("energy_full_design")));
+    let p_now = bat_dir.as_ref().and_then(|d| read_int(&d.join("power_now")));
+    let v_now = bat_dir.as_ref().and_then(|d| read_int(&d.join("voltage_now")));
+    let status = bat_dir
+        .as_ref()
+        .and_then(|d| read_text(&d.join("status")))
+        .unwrap_or_else(|| if bat_dir.is_some() { "Unknown".to_owned() } else { "Missing".to_owned() });
+
+    let power_w = p_now.map(|p| {
+        let w = (p.abs() as f64) / 1_000_000.0;
+        let signed = if status.eq_ignore_ascii_case("discharging") { -w } else { w };
+        (signed * 100.0).round() / 100.0
+    });
+    let health_percent = match (e_full, e_design) {
+        (Some(f), Some(d)) if d > 0 => Some(((f as f64 / d as f64) * 1000.0).round() / 10.0),
+        _ => None,
+    };
+
+    let cons = read_int(&paths.legion().join("battery_conservation"))
+        .or_else(|| read_int(&paths.ideapad().join("conservation_mode")));
+    let rapid = read_int(&paths.legion().join("rapidcharge"));
+
+    BatteryInfo {
+        percent: bat_dir.as_ref().and_then(|d| read_int(&d.join("capacity"))),
+        status,
+        ac_online,
+        power_w,
+        voltage_v: v_now.map(|v| (v as f64) / 1_000_000.0),
+        energy_now_wh: e_now.map(|v| (v as f64) / 1_000_000.0),
+        energy_full_wh: e_full.map(|v| (v as f64) / 1_000_000.0),
+        energy_design_wh: e_design.map(|v| (v as f64) / 1_000_000.0),
+        health_percent,
+        cycle_count: bat_dir.as_ref().and_then(|d| read_int(&d.join("cycle_count"))),
+        conservation_mode: cons == Some(1),
+        rapid_charge: rapid == Some(1),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemMetrics {
+    pub cpu_model: String,
+    pub cpu_util_percent: Option<u8>,
+    pub cpu_clock_ghz: Option<f64>,
+    pub cpu_temp_c: Option<f64>,
+    pub pch_temp_c: Option<f64>,
+    pub fan1_rpm: Option<i64>,
+    pub fan2_rpm: Option<i64>,
+    pub ram_used_gb: Option<f64>,
+    pub ram_total_gb: Option<f64>,
+    pub ram_temp_c: Option<f64>,
+    pub disk_temps_c: Vec<f64>,
+}
+
+static LAST_CPU_STAT: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static CPU_MODEL_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
+
+fn read_cpu_util(paths: &SysfsPaths) -> Option<u8> {
+    let raw = read_text(&paths.proc().join("stat"))?;
+    let first = raw.lines().next()?;
+    let mut toks = first.split_whitespace();
+    if toks.next()? != "cpu" {
+        return None;
+    }
+    let nums: Vec<u64> = toks.take(7).filter_map(|t| t.parse().ok()).collect();
+    if nums.len() < 4 {
+        return None;
+    }
+    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+    let total: u64 = nums.iter().sum();
+    let mut guard = LAST_CPU_STAT.lock().ok()?;
+    let prev = guard.replace((total, idle));
+    let Some((pt, pi)) = prev else {
+        return Some(0);
+    };
+    if total <= pt {
+        return Some(0);
+    }
+    let dt = total - pt;
+    let di = idle.saturating_sub(pi);
+    let pct = (((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0).round() as u8;
+    Some(pct.min(100))
+}
+
+fn read_cpu_model(paths: &SysfsPaths) -> String {
+    let map = CPU_MODEL_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(g) = map.lock()
+        && let Some(cached) = g.get(&paths.root)
+    {
+        return cached.clone();
+    }
+    let raw = read_text(&paths.proc().join("cpuinfo")).unwrap_or_default();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("model name")
+            && let Some((_, val)) = rest.split_once(':')
+        {
+            let mut clean = val.trim().to_owned();
+            for prefix in ["12th Gen ", "13th Gen ", "14th Gen "] {
+                if let Some(s) = clean.strip_prefix(prefix) {
+                    clean = s.to_owned();
+                }
+            }
+            clean = clean
+                .replace("Intel(R) ", "Intel ")
+                .replace("Core(TM) ", "Core ")
+                .trim()
+                .to_owned();
+            if let Ok(mut g) = map.lock() {
+                g.insert(paths.root.clone(), clean.clone());
+            }
+            return clean;
+        }
+    }
+    "CPU".to_owned()
+}
+
+fn read_ram_gb(paths: &SysfsPaths) -> (Option<f64>, Option<f64>) {
+    let Some(raw) = read_text(&paths.proc().join("meminfo")) else {
+        return (None, None);
+    };
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    match (total_kb, avail_kb) {
+        (Some(t), Some(a)) if t > 0 => {
+            let total = ((t as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+            let used = ((t.saturating_sub(a) as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+            (Some(used), Some(total))
+        }
+        _ => (None, None),
+    }
+}
+
+pub fn read_system_metrics(paths: &SysfsPaths) -> SystemMetrics {
+    let mut hw_by_name: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(paths.hwmon()) {
+        let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        dirs.sort();
+        for d in dirs {
+            if let Some(name) = read_text(&d.join("name")) {
+                hw_by_name.entry(name).or_default().push(d);
+            }
+        }
+    }
+
+    let legion_hw = hw_by_name.get("legion_hwmon").and_then(|v| v.first());
+    let core_hw = hw_by_name.get("coretemp").and_then(|v| v.first());
+    let acpitz_hw = hw_by_name.get("acpitz").and_then(|v| v.first());
+
+    let cpu_mc = core_hw
+        .and_then(|d| read_int(&d.join("temp1_input")))
+        .or_else(|| legion_hw.and_then(|d| read_int(&d.join("temp1_input"))));
+    let pch_mc = acpitz_hw.and_then(|d| read_int(&d.join("temp1_input")));
+    let freq_khz = read_int(&paths.cpu0_freq());
+    let (ram_used_gb, ram_total_gb) = read_ram_gb(paths);
+
+    let ram_temp_c = hw_by_name
+        .get("spd5118")
+        .and_then(|dirs| {
+            dirs.iter()
+                .filter_map(|d| read_int(&d.join("temp1_input")).map(|t| t as f64 / 1000.0))
+                .reduce(f64::max)
+        })
+        .map(|t| (t * 10.0).round() / 10.0);
+
+    let disk_temps_c = hw_by_name
+        .get("nvme")
+        .map(|dirs| {
+            dirs.iter()
+                .filter_map(|d| read_int(&d.join("temp1_input")).map(|t| ((t as f64 / 100.0).round()) / 10.0))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    SystemMetrics {
+        cpu_model: read_cpu_model(paths),
+        cpu_util_percent: read_cpu_util(paths),
+        cpu_clock_ghz: freq_khz.map(|k| ((k as f64 / 10_000.0).round()) / 100.0),
+        cpu_temp_c: cpu_mc.map(|t| ((t as f64 / 100.0).round()) / 10.0),
+        pch_temp_c: pch_mc.map(|t| ((t as f64 / 100.0).round()) / 10.0),
+        fan1_rpm: legion_hw.and_then(|d| read_int(&d.join("fan1_input"))),
+        fan2_rpm: legion_hw.and_then(|d| read_int(&d.join("fan2_input"))),
+        ram_used_gb,
+        ram_total_gb,
+        ram_temp_c,
+        disk_temps_c,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WmiLimit {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub unit: &'static str,
+    pub current: Option<i64>,
+    pub default_value: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub step: i64,
+}
+
+pub fn read_wmi_limits(paths: &SysfsPaths) -> Vec<WmiLimit> {
+    let mut out = Vec::new();
+    let wmi_dir = paths.wmi_other();
+    if !wmi_dir.is_dir() {
+        return out;
+    }
+    for (key, label, unit) in WMI_LIMIT_LABELS {
+        let dir = wmi_dir.join(key);
+        if !dir.is_dir() {
+            continue;
+        }
+        let (Some(mn), Some(mx)) = (read_int(&dir.join("min_value")), read_int(&dir.join("max_value"))) else {
+            continue;
+        };
+        let step = read_int(&dir.join("scalar_increment")).unwrap_or(1).max(1);
+        let current = read_int(&dir.join("current_value"));
+        let default_value = read_int(&dir.join("default_value"))
+            .filter(|v| (*v >= mn) && (*v <= mx))
+            .unwrap_or(mx);
+        out.push(WmiLimit {
+            key,
+            label,
+            unit,
+            current,
+            default_value,
+            min_value: mn,
+            max_value: mx,
+            step,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FanCurvePoint {
+    pub index: u8,
+    pub temp_c: i64,
+    pub fan1_rpm: i64,
+    pub fan2_rpm: i64,
+}
+
+pub fn read_fan_curve(paths: &SysfsPaths) -> Vec<FanCurvePoint> {
+    let Some(legion_hw) = find_hwmon("legion_hwmon", paths) else {
+        return Vec::new();
+    };
+    let size = read_int(&legion_hw.join("auto_points_size")).unwrap_or(10).clamp(1, 10) as u8;
+    let mut pts = Vec::with_capacity(size as usize);
+    for i in 1..=size {
+        let (Some(t), Some(f1), Some(f2)) = (
+            read_int(&legion_hw.join(format!("pwm1_auto_point{i}_temp"))),
+            read_int(&legion_hw.join(format!("pwm1_auto_point{i}_pwm"))),
+            read_int(&legion_hw.join(format!("pwm2_auto_point{i}_pwm"))),
+        ) else {
+            continue;
+        };
+        pts.push(FanCurvePoint {
+            index: i,
+            temp_c: t,
+            fan1_rpm: f1,
+            fan2_rpm: f2,
+        });
+    }
+    pts
+}
+
+pub fn read_power_mode(paths: &SysfsPaths) -> (String, Vec<String>) {
+    let raw = read_text(&paths.platform_profile_choices()).unwrap_or_default();
+    let choices: Vec<String> = raw
+        .split_whitespace()
+        .filter(|c| POWER_MODES.contains(c))
+        .map(str::to_owned)
+        .collect();
+    let current = read_text(&paths.platform_profile()).unwrap_or_else(|| "balanced".to_owned());
+    let final_choices = if choices.is_empty() {
+        POWER_MODES.iter().map(|&s| s.to_owned()).collect()
+    } else {
+        choices
+    };
+    (current, final_choices)
+}
+
+pub fn read_fan_fullspeed(paths: &SysfsPaths) -> Option<bool> {
+    read_int(&paths.legion().join("fan_fullspeed")).map(|v| v == 1)
+}
+
+pub fn read_gpu_working_mode(paths: &SysfsPaths) -> Option<&'static str> {
+    let gsync = read_int(&paths.legion().join("gsync"));
+    let igpu = read_int(&paths.legion().join("igpumode"));
+    if gsync.is_none() && igpu.is_none() {
+        return None;
+    }
+    if gsync == Some(0) {
+        Some("dgpu")
+    } else if igpu == Some(1) {
+        Some("hybrid-igpu")
+    } else if igpu == Some(2) {
+        Some("hybrid-auto")
+    } else {
+        Some("hybrid")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardwareToggles {
+    pub fn_lock: Option<bool>,
+    pub camera_power: Option<bool>,
+    pub touchpad: Option<bool>,
+    pub winkey: Option<bool>,
+}
+
+pub fn read_toggles(paths: &SysfsPaths) -> HardwareToggles {
+    HardwareToggles {
+        fn_lock: read_int(&paths.ideapad().join("fn_lock")).map(|v| v == 1),
+        camera_power: read_int(&paths.ideapad().join("camera_power")).map(|v| v == 1),
+        touchpad: read_int(&paths.legion().join("touchpad")).map(|v| v == 1),
+        winkey: read_int(&paths.legion().join("winkey")).map(|v| v == 1),
+    }
+}
+
+pub fn parse_wpctl_volume(raw: &str) -> Option<(u8, bool)> {
+    let muted = raw.contains("[MUTED]");
+    let vol_f = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<f64>().ok())?;
+    let pct = (vol_f * 100.0).round().clamp(0.0, 150.0) as u8;
+    Some((pct, muted))
+}
+
+pub fn read_speaker_state() -> Option<(u8, bool)> {
+    let out = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_wpctl_volume(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn set_speaker_muted(muted: bool) -> (bool, String) {
+    match Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", if muted { "1" } else { "0" }])
+        .output()
+    {
+        Ok(out) if out.status.success() => (
+            true,
+            if muted { "Speaker muted" } else { "Speaker unmuted" }.to_owned(),
+        ),
+        Ok(out) => (false, String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        Err(e) => (false, format!("wpctl failed: {e}")),
+    }
+}
+
+pub fn set_speaker_volume(percent: u8) -> (bool, String) {
+    let pct = percent.min(100);
+    let arg = format!("{pct}%");
+    match Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &arg])
+        .output()
+    {
+        Ok(out) if out.status.success() => (true, format!("Speaker volume set to {pct}%")),
+        Ok(out) => (false, String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        Err(e) => (false, format!("wpctl failed: {e}")),
+    }
+}
+
+pub fn read_brightness_percent(paths: &SysfsPaths) -> Option<u8> {
+    let entries = fs::read_dir(paths.backlight()).ok()?;
+    let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    dirs.sort();
+    for d in dirs {
+        if let (Some(cur), Some(max)) = (read_int(&d.join("brightness")), read_int(&d.join("max_brightness")))
+            && max > 0
+        {
+            let pct = ((cur as f64 / max as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+            return Some(pct);
+        }
+    }
+    None
+}
+
+pub fn set_brightness_percent(percent: u8) -> (bool, String) {
+    let pct = percent.min(100);
+    let Some(info) = read_display_info() else {
+        return (false, "No configurable KDE Wayland display found".to_owned());
+    };
+    let arg = format!("output.{}.brightness.{pct}", info.output_name);
+    match run_kscreen(&[&arg]) {
+        Ok(_) => (true, format!("Display brightness set to {pct}%")),
+        Err(e) => (false, e),
+    }
+}
+
+pub fn is_process_running(paths: &SysfsPaths, query: &str) -> bool {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(paths.proc()) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Some(comm) = read_text(&entry.path().join("comm"))
+            && comm.to_ascii_lowercase().contains(&needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn read_active_wifi_ssid() -> Option<String> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(ssid) = line.strip_prefix("yes:")
+            && !ssid.is_empty()
+        {
+            return Some(ssid.to_owned());
+        }
+    }
+    None
+}
+
+pub fn send_desktop_notification(title: &str, body: &str, icon: Option<&Path>) {
+    let mut cmd = Command::new("notify-send");
+    cmd.args([
+        "-a",
+        "Lenovo Legion Toolkit",
+        "-t",
+        "2500",
+        "-h",
+        "string:x-canonical-private-synchronous:llt-loq-osd",
+    ]);
+    if let Some(ic) = icon
+        && ic.exists()
+    {
+        cmd.arg("-i").arg(ic);
+    }
+    cmd.args([title, body]);
+    let _ = cmd.output();
+}
+
+pub fn read_mic_muted() -> Option<bool> {
+    let out = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).contains("[MUTED]"))
+}
+
+pub fn set_mic_muted(muted: bool) -> (bool, String) {
+    match Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", if muted { "1" } else { "0" }])
+        .output()
+    {
+        Ok(out) if out.status.success() => (
+            true,
+            if muted { "Microphone muted" } else { "Microphone active" }.to_owned(),
+        ),
+        Ok(out) => (
+            false,
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ),
+        Err(e) => (false, format!("wpctl failed: {e}")),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MachineInfo {
+    pub model: String,
+    pub product_name: String,
+    pub bios: String,
+    pub kernel: String,
+    pub legion_module: String,
+}
+
+pub fn read_machine_info(paths: &SysfsPaths) -> MachineInfo {
+    let kernel = read_text(&paths.proc().join("sys/kernel/osrelease"))
+        .unwrap_or_else(|| "Linux".to_owned());
+    MachineInfo {
+        model: read_text(&paths.dmi().join("product_version")).unwrap_or_else(|| "Unknown".to_owned()),
+        product_name: read_text(&paths.dmi().join("product_name")).unwrap_or_else(|| "Unknown".to_owned()),
+        bios: read_text(&paths.dmi().join("bios_version")).unwrap_or_else(|| "Unknown".to_owned()),
+        kernel,
+        legion_module: if paths.legion().is_dir() { "Loaded" } else { "Not loaded" }.to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuProcess {
+    pub pid: u32,
+    pub name: String,
+    pub memory_mb: Option<u32>,
+    pub protected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuState {
+    Active,
+    Sleeping,
+    Unavailable,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuInfo {
+    pub state: GpuState,
+    pub name: String,
+    pub temp_c: Option<u32>,
+    pub util_percent: Option<u32>,
+    pub power_w: Option<f64>,
+    pub vram_used_mb: Option<u32>,
+    pub vram_total_mb: Option<u32>,
+    pub clock_mhz: Option<u32>,
+    pub max_clock_mhz: Option<u32>,
+    pub pstate: String,
+    pub process_entries: Vec<GpuProcess>,
+    pub rtd3_status: String,
+}
+
+impl Default for GpuInfo {
+    fn default() -> Self {
+        Self {
+            state: GpuState::Unavailable,
+            name: "NVIDIA dGPU".to_owned(),
+            temp_c: None,
+            util_percent: None,
+            power_w: None,
+            vram_used_mb: None,
+            vram_total_mb: None,
+            clock_mhz: None,
+            max_clock_mhz: None,
+            pstate: String::new(),
+            process_entries: Vec::new(),
+            rtd3_status: String::new(),
+        }
+    }
+}
+
+pub fn read_nvidia_rtd3_status(paths: &SysfsPaths) -> String {
+    let gpus_dir = paths.proc().join("driver/nvidia/gpus");
+    if let Ok(entries) = fs::read_dir(gpus_dir) {
+        let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        dirs.sort();
+        for d in dirs {
+            if let Some(txt) = read_text(&d.join("power")) {
+                for line in txt.lines() {
+                    if let Some(rest) = line.strip_prefix("Runtime D3 status:") {
+                        return rest.trim().to_owned();
+                    }
+                }
+            }
+        }
+    }
+    "Unknown".to_owned()
+}
+
+pub fn find_nvidia_pci_dir(paths: &SysfsPaths) -> Option<PathBuf> {
+    let entries = fs::read_dir(paths.pci_devices()).ok()?;
+    let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    dirs.sort();
+    dirs.into_iter().find(|d| {
+        read_text(&d.join("vendor")).as_deref() == Some("0x10de")
+            && read_text(&d.join("class")).is_some_and(|c| c.starts_with("0x03"))
+    })
+}
+
+pub fn parse_gpu_processes(compute_csv: &str, pmon_out: &str) -> Vec<GpuProcess> {
+    let mut by_pid: BTreeMap<u32, GpuProcess> = BTreeMap::new();
+    for line in compute_csv.lines() {
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() >= 2
+            && let Ok(pid) = cols[0].parse::<u32>()
+        {
+            let name = Path::new(cols[1])
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(cols[1])
+                .to_owned();
+            let memory_mb = cols.get(2).and_then(|s| s.parse::<f64>().ok()).map(|v| v as u32);
+            let protected = PROTECTED_GPU_PROCESSES.contains(&name.as_str());
+            by_pid.insert(pid, GpuProcess { pid, name, memory_mb, protected });
+        }
+    }
+
+    for line in pmon_out.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let mut it = s.split_whitespace();
+        let Some(_gpu) = it.next() else { continue };
+        let Some(pid_str) = it.next() else { continue };
+        let Ok(pid) = pid_str.parse::<u32>() else { continue };
+        // Skip 7 numeric/type columns: type sm mem enc dec jpg ofa
+        let mut ok = true;
+        for _ in 0..7 {
+            if it.next().is_none() {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let cmd_parts: Vec<&str> = it.collect();
+        if cmd_parts.is_empty() {
+            continue;
+        }
+        let raw_name = cmd_parts.join(" ");
+        let name = Path::new(raw_name.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw_name.trim())
+            .to_owned();
+        if name != "-" {
+            let protected = PROTECTED_GPU_PROCESSES.contains(&name.as_str());
+            by_pid.entry(pid).or_insert(GpuProcess {
+                pid,
+                name,
+                memory_mb: None,
+                protected,
+            });
+        }
+    }
+
+    let mut entries: Vec<GpuProcess> = by_pid.into_values().collect();
+    entries.sort_by(|a, b| {
+        a.protected
+            .cmp(&b.protected)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    entries
+}
+
+pub fn read_gpu_info(paths: &SysfsPaths) -> GpuInfo {
+    if let Some(pci_dir) = find_nvidia_pci_dir(paths)
+        && read_text(&pci_dir.join("power/runtime_status")).as_deref() == Some("suspended")
+    {
+        return GpuInfo {
+            state: GpuState::Sleeping,
+            name: "GeForce RTX 5050 Laptop GPU".to_owned(),
+            rtd3_status: "Enabled (D3cold)".to_owned(),
+            ..GpuInfo::default()
+        };
+    }
+
+    let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total,clocks.gr,clocks.max.gr,pstate",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    else {
+        return GpuInfo::default();
+    };
+    if !out.status.success() {
+        return GpuInfo::default();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Some(first_line) = stdout.lines().next() else {
+        return GpuInfo::default();
+    };
+    let parts: Vec<&str> = first_line.split(',').map(str::trim).collect();
+    if parts.len() < 9 {
+        return GpuInfo::default();
+    }
+    let to_u32 = |s: &str| s.parse::<f64>().ok().map(|v| v.round() as u32);
+    let to_f64 = |s: &str| s.parse::<f64>().ok().map(|v| (v * 10.0).round() / 10.0);
+
+    let comp_csv = Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let pmon_out = Command::new("nvidia-smi")
+        .args(["pmon", "-c", "1"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    GpuInfo {
+        state: GpuState::Active,
+        name: parts[0].replace("NVIDIA ", ""),
+        temp_c: to_u32(parts[1]),
+        util_percent: to_u32(parts[2]),
+        power_w: to_f64(parts[3]),
+        vram_used_mb: to_u32(parts[4]),
+        vram_total_mb: to_u32(parts[5]),
+        clock_mhz: to_u32(parts[6]),
+        max_clock_mhz: to_u32(parts[7]),
+        pstate: parts[8].to_owned(),
+        process_entries: parse_gpu_processes(&comp_csv, &pmon_out),
+        rtd3_status: read_nvidia_rtd3_status(paths),
+    }
+}
+
+pub fn kill_dgpu_processes_with<F>(info: &GpuInfo, mut kill_fn: F) -> (bool, String)
+where
+    F: FnMut(u32) -> Result<(), String>,
+{
+    match info.state {
+        GpuState::Sleeping => return (true, "Discrete GPU is already Powered Off (D3cold)".to_owned()),
+        GpuState::Unavailable => return (false, "Discrete GPU is unavailable".to_owned()),
+        GpuState::Active => {}
+    }
+
+    let my_pid = std::process::id();
+    let targets: Vec<&GpuProcess> = info
+        .process_entries
+        .iter()
+        .filter(|p| !p.protected && p.pid != my_pid)
+        .collect();
+    if targets.is_empty() {
+        let protected: Vec<&str> = info
+            .process_entries
+            .iter()
+            .filter(|p| p.protected)
+            .map(|p| p.name.as_str())
+            .collect();
+        return if protected.is_empty() {
+            (true, "No active apps holding the discrete GPU".to_owned())
+        } else {
+            (true, format!("No user apps to kill (protected: {})", protected.join(", ")))
+        };
+    }
+
+    let mut killed = Vec::new();
+    let mut failed = Vec::new();
+    for proc in targets {
+        match kill_fn(proc.pid) {
+            Ok(()) => killed.push(format!("{} ({})", proc.name, proc.pid)),
+            Err(e) => failed.push(format!("{}: {e}", proc.name)),
+        }
+    }
+    if killed.is_empty() && !failed.is_empty() {
+        return (false, format!("Could not terminate dGPU apps: {}", failed.join("; ")));
+    }
+    let mut msg = format!("Sent SIGTERM to {} dGPU app(s): {}", killed.len(), killed.join(", "));
+    if !failed.is_empty() {
+        msg.push_str(&format!(" (skipped: {})", failed.join(", ")));
+    }
+    (true, msg)
+}
+
+pub fn kill_dgpu_processes(paths: &SysfsPaths) -> (bool, String) {
+    let info = read_gpu_info(paths);
+    kill_dgpu_processes_with(&info, |pid| {
+        // SAFETY: sending SIGTERM to an unprivileged user PID; kernel enforces UID permissions.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                Ok(())
+            } else {
+                Err(err.to_string())
+            }
+        }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayMode {
+    pub mode_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: f64,
+    pub current: bool,
+}
+
+impl DisplayMode {
+    pub fn rounded_hz(&self) -> u32 {
+        self.refresh_hz.round() as u32
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DisplayInfo {
+    pub output_name: String,
+    pub current_mode: Option<DisplayMode>,
+    pub same_res_modes: Vec<DisplayMode>,
+    pub all_modes: Vec<DisplayMode>,
+    pub scale: f64,
+}
+
+impl DisplayInfo {
+    pub fn unique_resolutions(&self) -> Vec<(u32, u32)> {
+        let mut seen: Vec<(u32, u32)> = Vec::new();
+        for m in &self.all_modes {
+            let pair = (m.width, m.height);
+            if !seen.contains(&pair) {
+                seen.push(pair);
+            }
+        }
+        seen.sort_by_key(|a| std::cmp::Reverse((a.0 * a.1, a.0)));
+        seen
+    }
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn parse_kscreen_output(raw: &str) -> Option<DisplayInfo> {
+    let clean = strip_ansi(raw);
+    let mut current_output: Option<String> = None;
+    let mut outputs: BTreeMap<String, Vec<DisplayMode>> = BTreeMap::new();
+    let mut scales: BTreeMap<String, f64> = BTreeMap::new();
+
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Output:") {
+            let mut toks = rest.split_whitespace();
+            let _num = toks.next();
+            if let Some(name) = toks.next() {
+                current_output = Some(name.to_owned());
+                outputs.entry(name.to_owned()).or_default();
+            }
+            continue;
+        }
+        let Some(ref out_name) = current_output else { continue };
+        if let Some(rest) = trimmed.strip_prefix("Modes:") {
+            for tok in rest.split_whitespace() {
+                let Some((id, tail)) = tok.split_once(':') else { continue };
+                let Some((dims, hz_flags)) = tail.split_once('@') else { continue };
+                let Some((w_s, h_s)) = dims.split_once('x') else { continue };
+                let current = hz_flags.contains('*');
+                let hz_clean = hz_flags.trim_end_matches(['*', '!']);
+                if let (Ok(width), Ok(height), Ok(refresh_hz)) =
+                    (w_s.parse::<u32>(), h_s.parse::<u32>(), hz_clean.parse::<f64>())
+                {
+                    outputs.entry(out_name.clone()).or_default().push(DisplayMode {
+                        mode_id: id.to_owned(),
+                        width,
+                        height,
+                        refresh_hz,
+                        current,
+                    });
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Scale:")
+            && let Ok(sc) = rest.trim().parse::<f64>()
+        {
+            scales.insert(out_name.clone(), sc);
+        }
+    }
+
+    if outputs.is_empty() {
+        return None;
+    }
+    let chosen = outputs
+        .keys()
+        .find(|k| k.starts_with("eDP"))
+        .or_else(|| outputs.iter().find(|(_, v)| !v.is_empty()).map(|(k, _)| k))?
+        .clone();
+    let all_modes = outputs.remove(&chosen).unwrap_or_default();
+    let scale = scales.get(&chosen).copied().unwrap_or(1.0);
+    let current_mode = all_modes
+        .iter()
+        .find(|m| m.current)
+        .or_else(|| all_modes.first())
+        .cloned();
+    let mut same_res_modes: Vec<DisplayMode> = match &current_mode {
+        Some(cur) => all_modes
+            .iter()
+            .filter(|m| m.width == cur.width && m.height == cur.height)
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    };
+    same_res_modes.sort_by(|a, b| b.refresh_hz.total_cmp(&a.refresh_hz));
+
+    Some(DisplayInfo {
+        output_name: chosen,
+        current_mode,
+        same_res_modes,
+        all_modes,
+        scale,
+    })
+}
+
+fn kscreen_env() -> Option<BTreeMap<String, String>> {
+    let mut env_map: BTreeMap<String, String> = env::vars().collect();
+    // SAFETY: getuid() is always safe to call.
+    let uid = unsafe { libc::getuid() };
+    let runtime_dir = env_map
+        .get("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+
+    if let Some(wl) = env_map.get("WAYLAND_DISPLAY")
+        && !wl.is_empty()
+        && runtime_dir.join(wl).exists()
+    {
+        env_map.entry("QT_QPA_PLATFORM".to_owned()).or_insert_with(|| "wayland".to_owned());
+        return Some(env_map);
+    }
+
+    if let Ok(entries) = fs::read_dir(&runtime_dir) {
+        let mut socks: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        socks.sort();
+        for sock in socks {
+            let Some(name) = sock.file_name().and_then(|s| s.to_str()) else { continue };
+            if name.starts_with("wayland-")
+                && !name.ends_with(".lock")
+                && sock.metadata().is_ok_and(|m| m.file_type().is_socket())
+            {
+                env_map.insert("WAYLAND_DISPLAY".to_owned(), name.to_owned());
+                env_map.insert("QT_QPA_PLATFORM".to_owned(), "wayland".to_owned());
+                return Some(env_map);
+            }
+        }
+    }
+
+    if env_map.get("DISPLAY").is_some_and(|s| !s.is_empty()) {
+        return Some(env_map);
+    }
+    None
+}
+
+fn run_kscreen(args: &[&str]) -> Result<String, String> {
+    let env_map = kscreen_env().ok_or_else(|| "Wayland display session not ready".to_owned())?;
+    let out = Command::new("kscreen-doctor")
+        .args(args)
+        .env_clear()
+        .envs(&env_map)
+        .output()
+        .map_err(|e| format!("kscreen-doctor failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() { "kscreen-doctor failed".to_owned() } else { err });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn read_display_info() -> Option<DisplayInfo> {
+    let stdout = run_kscreen(&["-o"]).ok()?;
+    parse_kscreen_output(&stdout)
+}
+
+pub fn set_refresh_rate_hz(target_hz: u32) -> (bool, String) {
+    let Some(info) = read_display_info() else {
+        return (false, "No configurable KDE Wayland display found".to_owned());
+    };
+    let Some(best) = info
+        .same_res_modes
+        .iter()
+        .min_by(|a, b| (a.refresh_hz - target_hz as f64).abs().total_cmp(&(b.refresh_hz - target_hz as f64).abs()))
+    else {
+        return (false, "No display modes found".to_owned());
+    };
+    if (best.refresh_hz - target_hz as f64).abs() > 5.0 {
+        let avail: Vec<String> = info.same_res_modes.iter().map(|m| format!("{}Hz", m.rounded_hz())).collect();
+        return (false, format!("{target_hz}Hz unavailable (available: {})", avail.join(", ")));
+    }
+    if info.current_mode.as_ref().is_some_and(|c| c.mode_id == best.mode_id) {
+        return (true, format!("{} already at {}Hz", info.output_name, best.rounded_hz()));
+    }
+    let arg = format!("output.{}.mode.{}", info.output_name, best.mode_id);
+    match run_kscreen(&[&arg]) {
+        Ok(_) => (true, format!("Switched {} to {}Hz", info.output_name, best.rounded_hz())),
+        Err(e) => (false, e),
+    }
+}
+
+pub fn set_refresh_rate_and_persist(target_hz: u32, paths: &SysfsPaths) -> (bool, String) {
+    let (ok, msg) = set_refresh_rate_hz(target_hz);
+    if ok {
+        let mut settings = crate::config::Settings::load(None);
+        if settings.persist_refresh_rate {
+            if read_battery(paths).ac_online {
+                settings.ac_refresh_rate_hz = target_hz;
+            } else {
+                settings.battery_refresh_rate_hz = target_hz;
+            }
+            let _ = settings.save(None);
+        }
+    }
+    (ok, msg)
+}
+
+pub fn set_resolution(width: u32, height: u32) -> (bool, String) {
+    let Some(info) = read_display_info() else {
+        return (false, "No configurable KDE Wayland display found".to_owned());
+    };
+    let cur_hz = info.current_mode.as_ref().map_or(144.0, |m| m.refresh_hz);
+    let Some(best) = info
+        .all_modes
+        .iter()
+        .filter(|m| m.width == width && m.height == height)
+        .min_by(|a, b| (a.refresh_hz - cur_hz).abs().total_cmp(&(b.refresh_hz - cur_hz).abs()))
+    else {
+        return (false, format!("Resolution {width}x{height} unavailable"));
+    };
+    if info.current_mode.as_ref().is_some_and(|c| c.mode_id == best.mode_id) {
+        return (true, format!("{} already at {width}x{height}", info.output_name));
+    }
+    let arg = format!("output.{}.mode.{}", info.output_name, best.mode_id);
+    match run_kscreen(&[&arg]) {
+        Ok(_) => (true, format!("Switched {} to {width}x{height} @ {}Hz", info.output_name, best.rounded_hz())),
+        Err(e) => (false, e),
+    }
+}
+
+pub fn set_display_scale(scale: f64) -> (bool, String) {
+    if !(0.5..=3.0).contains(&scale) {
+        return (false, "Scale must be between 0.5 and 3.0".to_owned());
+    }
+    let Some(info) = read_display_info() else {
+        return (false, "No configurable KDE Wayland display found".to_owned());
+    };
+    let arg = format!("output.{}.scale.{scale}", info.output_name);
+    match run_kscreen(&[&arg]) {
+        Ok(_) => (true, format!("Set {} scale to {}%", info.output_name, (scale * 100.0).round() as u32)),
+        Err(e) => (false, e),
+    }
+}
+
+pub fn turn_off_screen() -> (bool, String) {
+    match run_kscreen(&["--dpms", "off"]) {
+        Ok(_) => (true, "Display turned off (DPMS)".to_owned()),
+        Err(e) => (false, e),
+    }
+}
+
+pub fn sync_powerprofilesctl(power_mode: &str, sync_quiet: bool) {
+    if !sync_quiet || power_mode != "low-power" {
+        return;
+    }
+    // Fedora 45+ ships tuned-ppd over UPower D-Bus without the powerprofilesctl CLI.
+    let dbus_ok = Command::new("busctl")
+        .args([
+            "set-property",
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+            "ActiveProfile",
+            "s",
+            "power-saver",
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !dbus_ok {
+        let _ = Command::new("powerprofilesctl").args(["set", "power-saver"]).output();
+    }
+}
+
+pub fn call_helper(args: &[&str]) -> (bool, String) {
+    let helper = if Path::new(HELPER_PATH).exists() {
+        HELPER_PATH
+    } else {
+        "llt-loq-helper"
+    };
+    // SAFETY: geteuid() is always safe to call.
+    let is_root = unsafe { libc::geteuid() == 0 };
+    let mut cmd = if is_root {
+        Command::new(helper)
+    } else {
+        let mut c = Command::new("pkexec");
+        c.arg(helper);
+        c
+    };
+    cmd.args(args);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            (true, if s.is_empty() { "OK".to_owned() } else { s })
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let msg = if err.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_owned()
+            } else {
+                err
+            };
+            (false, if msg.is_empty() { format!("Helper failed ({})", out.status) } else { msg })
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+pub fn set_power_mode(mode: &str, sync_quiet: bool) -> (bool, String) {
+    let (ok, msg) = call_helper(&["set-power-mode", mode]);
+    if ok {
+        sync_powerprofilesctl(mode, sync_quiet);
+    }
+    (ok, msg)
+}
+
+pub fn set_battery_mode(mode: &str) -> (bool, String) {
+    call_helper(&["set-battery-mode", mode])
+}
+
+pub fn set_gpu_working_mode(mode: &str) -> (bool, String) {
+    call_helper(&["set-gpu-mode", mode])
+}
+
+pub fn set_toggle(name: &str, enabled: bool) -> (bool, String) {
+    call_helper(&["set-toggle", name, if enabled { "1" } else { "0" }])
+}
+
+pub fn set_custom_limits(limits: &BTreeMap<String, i64>) -> (bool, String) {
+    match serde_json::to_string(limits) {
+        Ok(json) => call_helper(&["set-custom-limits", &json]),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+pub fn set_fan_curve(points: &[FanCurvePoint]) -> (bool, String) {
+    match serde_json::to_string(points) {
+        Ok(json) => call_helper(&["set-fan-curve", &json]),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+pub fn reset_fan_curve_defaults(mode: &str) -> (bool, String) {
+    call_helper(&["reset-fan-curve", mode])
+}
+
+pub fn set_fan_fullspeed(enabled: bool) -> (bool, String) {
+    call_helper(&["set-fan-fullspeed", if enabled { "1" } else { "0" }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write_file(path: PathBuf, text: &str) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).expect("mkdir");
+        }
+        fs::write(path, text).expect("write");
+    }
+
+    #[test]
+    fn sysfs_reads_and_kscreen_parse() {
+        let dir = tempdir().expect("tempdir");
+        let p = SysfsPaths::new(dir.path());
+        write_file(p.platform_profile_choices(), "low-power balanced performance max-power custom\n");
+        write_file(p.platform_profile(), "balanced\n");
+        write_file(p.power_supply().join("ACAD/type"), "Mains\n");
+        write_file(p.power_supply().join("ACAD/online"), "1\n");
+        write_file(p.power_supply().join("BAT1/type"), "Battery\n");
+        write_file(p.power_supply().join("BAT1/capacity"), "78\n");
+        write_file(p.power_supply().join("BAT1/energy_full"), "60510000\n");
+        write_file(p.power_supply().join("BAT1/energy_full_design"), "60000000\n");
+        write_file(p.legion().join("battery_conservation"), "1\n");
+        write_file(p.legion().join("gsync"), "1\n");
+        write_file(p.legion().join("igpumode"), "2\n");
+
+        let (cur, choices) = read_power_mode(&p);
+        assert_eq!(cur, "balanced");
+        assert!(choices.contains(&"custom".to_owned()));
+        assert_eq!(read_gpu_working_mode(&p), Some("hybrid-auto"));
+
+        let bat = read_battery(&p);
+        assert_eq!(bat.percent, Some(78));
+        assert!(bat.ac_online);
+        assert_eq!(bat.mode(), "conservation");
+        assert_eq!(bat.health_percent, Some(100.9));
+
+        let sample = "\x1b[01;32mOutput: \x1b[0;0m1 eDP-1 uuid\n\tModes: 1:1920x1080@144.00*! 2:1920x1080@60.00 3:1280x720@144.00\n\tScale: 1.25\n";
+        let disp = parse_kscreen_output(sample).expect("parse");
+        assert_eq!(disp.output_name, "eDP-1");
+        assert_eq!(disp.scale, 1.25);
+        assert_eq!(disp.unique_resolutions(), vec![(1920, 1080), (1280, 720)]);
+        assert_eq!(disp.current_mode.as_ref().map(DisplayMode::rounded_hz), Some(144));
+
+        // Linux 7.3+ uses lenovo-wmi-other-0 firmware-attributes directory name
+        write_file(
+            p.root.join("sys/class/firmware-attributes/lenovo-wmi-other-0/attributes/ppt_pl1_spl/min_value"),
+            "50\n",
+        );
+        write_file(
+            p.root.join("sys/class/firmware-attributes/lenovo-wmi-other-0/attributes/ppt_pl1_spl/max_value"),
+            "85\n",
+        );
+        write_file(
+            p.root.join("sys/class/firmware-attributes/lenovo-wmi-other-0/attributes/ppt_pl1_spl/default_value"),
+            "55\n",
+        );
+        let limits = read_wmi_limits(&p);
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].key, "ppt_pl1_spl");
+        assert_eq!(limits[0].default_value, 55);
+        assert_eq!(limits[0].current, None);
+
+        // Brightness, wpctl volume parsing, and /proc process detection
+        write_file(p.backlight().join("nvidia_wmi_ec_backlight/brightness"), "400\n");
+        write_file(p.backlight().join("nvidia_wmi_ec_backlight/max_brightness"), "800\n");
+        assert_eq!(read_brightness_percent(&p), Some(50));
+        assert_eq!(parse_wpctl_volume("Volume: 0.65"), Some((65, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.40 [MUTED]"), Some((40, true)));
+        write_file(p.proc().join("777/comm"), "steamwebhelper\n");
+        assert!(is_process_running(&p, "steam"));
+        assert!(!is_process_running(&p, "notrunning"));
+    }
+
+    #[test]
+    fn gpu_process_parsing_and_safe_kill_protects_compositor() {
+        let comp = "1810, /usr/bin/kwin_wayland, 6\n4321, /usr/bin/python3, 128\n";
+        let pmon = "# gpu pid type sm mem enc dec jpg ofa command\n 0 1810 C+G - - - - - - kwin_wayland\n 0 9999 G 12 4 - - - - Cyberpunk 2077\n";
+        let entries = parse_gpu_processes(comp, pmon);
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().find(|p| p.name == "kwin_wayland").expect("kwin").protected);
+        assert!(!entries.iter().find(|p| p.name == "Cyberpunk 2077").expect("cp").protected);
+
+        let info = GpuInfo {
+            state: GpuState::Active,
+            process_entries: entries,
+            ..GpuInfo::default()
+        };
+        let mut killed = Vec::new();
+        let (ok, msg) = kill_dgpu_processes_with(&info, |pid| {
+            killed.push(pid);
+            Ok(())
+        });
+        assert!(ok);
+        killed.sort();
+        assert_eq!(killed, vec![4321, 9999]);
+        assert!(!msg.contains("kwin_wayland"));
+
+        // Protected-only and sleeping states must never kill anything
+        let only_kwin = GpuInfo {
+            state: GpuState::Active,
+            process_entries: vec![GpuProcess { pid: 1810, name: "kwin_wayland".to_owned(), memory_mb: Some(6), protected: true }],
+            ..GpuInfo::default()
+        };
+        let mut killed2 = Vec::new();
+        let (ok2, msg2) = kill_dgpu_processes_with(&only_kwin, |pid| {
+            killed2.push(pid);
+            Ok(())
+        });
+        assert!(ok2);
+        assert!(killed2.is_empty());
+        assert!(msg2.contains("protected"));
+
+        let sleeping = GpuInfo { state: GpuState::Sleeping, ..GpuInfo::default() };
+        let (ok3, msg3) = kill_dgpu_processes_with(&sleeping, |_| panic!("must not kill when sleeping"));
+        assert!(ok3);
+        assert!(msg3.contains("D3cold"));
+    }
+
+    #[test]
+    fn gpu_d3cold_sysfs_returns_sleeping_without_nvidia_smi() {
+        let dir = tempdir().expect("tempdir");
+        let p = SysfsPaths::new(dir.path());
+        write_file(p.pci_devices().join("0000:01:00.0/vendor"), "0x10de\n");
+        write_file(p.pci_devices().join("0000:01:00.0/class"), "0x030000\n");
+        write_file(p.pci_devices().join("0000:01:00.0/power/runtime_status"), "suspended\n");
+        let info = read_gpu_info(&p);
+        assert_eq!(info.state, GpuState::Sleeping);
+    }
+}
