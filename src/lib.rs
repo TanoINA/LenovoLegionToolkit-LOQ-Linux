@@ -5,6 +5,7 @@ pub mod daemon_logic;
 pub mod hardware;
 pub mod helper_logic;
 pub mod keyboard_rgb;
+pub mod osd;
 pub mod ui_widgets;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -20,8 +20,8 @@ use ksni::blocking::TrayMethods;
 
 use llt_loq::VERSION;
 use llt_loq::config::{
-    AutomationRule, AutostartMode, RuleTrigger, Settings, get_autostart_mode, load_rgb_profile,
-    save_rgb_profile, set_autostart_mode,
+    AutomationRule, AutostartMode, OsdPosition, RuleTrigger, Settings, get_autostart_mode,
+    load_rgb_profile, save_rgb_profile, set_autostart_mode,
 };
 use llt_loq::hardware::{
     BatteryInfo, DisplayInfo, DisplayMode, FanCurvePoint, GPU_WORKING_MODES, GpuInfo, GpuState,
@@ -40,6 +40,7 @@ use llt_loq::keyboard_rgb::{
     apply_effects, find_spectrum_hidraw, get_brightness, get_profile, get_zone_states,
     reset_profile_default, set_brightness, set_profile,
 };
+use llt_loq::osd::{OsdKind, OsdNotification, trigger_osd};
 use llt_loq::ui_widgets::{
     BG_SIDEBAR, BG_WINDOW, BORDER_CARD, TEXT_MUTED, apply_fluent_theme, card_frame, control_card,
     kv_row_card, meter_row, nav_button, primary_button, rgb_24zone_canvas, sensor_card_frame,
@@ -138,13 +139,30 @@ impl LltTray {
     fn apply_power(&self, mode: &'static str) {
         thread::spawn(move || {
             let settings = Settings::load(None);
-            let _ = set_power_mode(mode, settings.sync_quiet_power_saver);
+            let (ok, _) = set_power_mode(mode, settings.sync_quiet_power_saver);
+            if ok && settings.notify_power_mode {
+                trigger_osd(&OsdNotification::new(
+                    OsdKind::from_power_mode(mode),
+                    power_mode_label(mode),
+                    settings.osd_position,
+                    settings.osd_duration_ms,
+                ));
+            }
         });
     }
 
     fn apply_hz(&self, hz: u32) {
         thread::spawn(move || {
-            let _ = set_refresh_rate_and_persist(hz, &SysfsPaths::default());
+            let (ok, _) = set_refresh_rate_and_persist(hz, &SysfsPaths::default());
+            let settings = Settings::load(None);
+            if ok && settings.notify_power_mode {
+                trigger_osd(&OsdNotification::new(
+                    OsdKind::RefreshRate,
+                    format!("{hz} Hz"),
+                    settings.osd_position,
+                    settings.osd_duration_ms,
+                ));
+            }
         });
     }
 }
@@ -1362,11 +1380,53 @@ impl LltApp {
             }
         });
 
-        control_card(ui, Some("info"), "Power Mode Notifications (Fn+Q)", "Show a KDE desktop notification whenever power mode changes.", 56.0, |ui| {
-            if toggle_switch(ui, &mut self.settings.notify_power_mode).changed() {
-                dirty = true;
-            }
-        });
+        control_card(
+            ui,
+            Some("info"),
+            "On-Screen Notifications (OSD)",
+            "Floating Wayland overlay for Fn+Q power modes, AC changes, refresh rate, and hardware toggles.",
+            350.0,
+            |ui| {
+                if toggle_switch(ui, &mut self.settings.notify_power_mode).changed() {
+                    dirty = true;
+                }
+                if ui.button("Test").clicked() {
+                    trigger_osd(&OsdNotification::new(
+                        OsdKind::from_power_mode(&self.power_mode),
+                        power_mode_label(&self.power_mode),
+                        self.settings.osd_position,
+                        self.settings.osd_duration_ms,
+                    ));
+                }
+                let dur_lbl = match self.settings.osd_duration_ms {
+                    0..=1500 => "1.2s",
+                    1501..=2600 => "2.0s",
+                    _ => "3.5s",
+                };
+                egui::ComboBox::from_id_salt("osd_dur")
+                    .width(64.0)
+                    .selected_text(dur_lbl)
+                    .show_ui(ui, |ui| {
+                        for (ms, lbl) in [(1200u32, "1.2s"), (2000, "2.0s"), (3500, "3.5s")] {
+                            if ui.selectable_label(self.settings.osd_duration_ms == ms, lbl).clicked() {
+                                self.settings.osd_duration_ms = ms;
+                                dirty = true;
+                            }
+                        }
+                    });
+                egui::ComboBox::from_id_salt("osd_pos")
+                    .width(120.0)
+                    .selected_text(self.settings.osd_position.label())
+                    .show_ui(ui, |ui| {
+                        for pos in OsdPosition::ALL {
+                            if ui.selectable_label(self.settings.osd_position == pos, pos.label()).clicked() {
+                                self.settings.osd_position = pos;
+                                dirty = true;
+                            }
+                        }
+                    });
+            },
+        );
 
         ui.add_space(6.0);
         let rules_w = (ui.available_width() - 32.0).max(300.0);

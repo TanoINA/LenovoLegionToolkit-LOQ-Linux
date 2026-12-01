@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 
 use crate::config::{RuleTrigger, Settings};
 use crate::hardware::{
-    SysfsPaths, is_process_running, power_mode_label, read_battery, read_power_mode,
+    HardwareToggles, SysfsPaths, is_process_running, power_mode_label, read_battery,
+    read_power_mode, read_toggles,
 };
+use crate::osd::OsdKind;
 
 pub type ApplyPowerFn = Box<dyn Fn(&str, bool) -> (bool, String) + Send + Sync>;
 pub type SyncQuietFn = Box<dyn Fn(&str, bool) + Send + Sync>;
-pub type NotifyFn = Box<dyn Fn(&str, &str) + Send + Sync>;
+pub type NotifyFn = Box<dyn Fn(OsdKind, &str, &Settings) + Send + Sync>;
 
 pub struct AutomationCallbacks {
     pub load_settings: Box<dyn Fn() -> Settings + Send + Sync>,
@@ -54,6 +56,7 @@ pub struct AutomationEngine {
 struct EngineState {
     last_ac: Option<bool>,
     last_mode: Option<String>,
+    last_toggles: Option<HardwareToggles>,
     last_power_apply: Option<Instant>,
     hz_retries_left: u8,
     active_rules: BTreeSet<String>,
@@ -68,11 +71,35 @@ impl AutomationEngine {
             state: Mutex::new(EngineState {
                 last_ac: None,
                 last_mode: None,
+                last_toggles: None,
                 last_power_apply: None,
                 hz_retries_left: 0,
                 active_rules: BTreeSet::new(),
             }),
         }
+    }
+
+    fn observe_toggles(&self, st: &mut EngineState, settings: &Settings) {
+        let cur = read_toggles(&self.paths);
+        if let Some(ref prev) = st.last_toggles
+            && settings.notify_power_mode
+        {
+            for (name, p, c) in [
+                ("Fn Lock", prev.fn_lock, cur.fn_lock),
+                ("Touchpad", prev.touchpad, cur.touchpad),
+                ("Win Key", prev.winkey, cur.winkey),
+                ("Camera", prev.camera_power, cur.camera_power),
+            ] {
+                if let (Some(pv), Some(cv)) = (p, c)
+                    && pv != cv
+                {
+                    let kind = if cv { OsdKind::ToggleOn } else { OsdKind::ToggleOff };
+                    let state_str = if cv { "Enabled" } else { "Disabled" };
+                    (self.cb.notify)(kind, &format!("{name} {state_str}"), settings);
+                }
+            }
+        }
+        st.last_toggles = Some(cur);
     }
 
     fn handle_mode_observation(
@@ -84,7 +111,7 @@ impl AutomationEngine {
     ) {
         let changed = st.last_mode.as_deref().is_some_and(|prev| prev != cur_mode);
         if changed && settings.notify_power_mode {
-            (self.cb.notify)("Power Mode", power_mode_label(cur_mode));
+            (self.cb.notify)(OsdKind::from_power_mode(cur_mode), power_mode_label(cur_mode), settings);
         }
         if settings.sync_quiet_power_saver
             && cur_mode == "low-power"
@@ -160,6 +187,9 @@ impl AutomationEngine {
                         parts.push(format!("rgb={rgb}:{}", if ok { "OK" } else { &msg }));
                     }
                     if !parts.is_empty() {
+                        if settings.notify_power_mode {
+                            (self.cb.notify)(OsdKind::Rule, &format!("Rule: {}", rule.name), settings);
+                        }
                         actions.push(format!("[rule:{}] {}", rule.name, parts.join(", ")));
                     }
                 }
@@ -180,6 +210,7 @@ impl AutomationEngine {
 
         if !settings.automation_enabled {
             self.handle_mode_observation(&mut st, &cur_mode, &settings, false);
+            self.observe_toggles(&mut st, &settings);
             return actions;
         }
 
@@ -198,11 +229,21 @@ impl AutomationEngine {
                 ));
             }
             self.handle_mode_observation(&mut st, &cur_mode, &settings, false);
+            self.observe_toggles(&mut st, &settings);
             self.evaluate_custom_rules(&mut st, &settings, bat.ac_online, &mut actions);
             return actions;
         }
 
+        let prev_ac = st.last_ac;
         st.last_ac = Some(bat.ac_online);
+        if prev_ac.is_some_and(|p| p != bat.ac_online) && settings.notify_power_mode {
+            let (kind, text) = if bat.ac_online {
+                (OsdKind::AcConnected, "AC Adapter Connected")
+            } else {
+                (OsdKind::AcDisconnected, "AC Adapter Disconnected")
+            };
+            (self.cb.notify)(kind, text, &settings);
+        }
 
         if settings.persist_refresh_rate {
             let target_hz = if bat.ac_online {
@@ -212,6 +253,9 @@ impl AutomationEngine {
             };
             let (ok, msg) = (self.cb.apply_hz)(target_hz);
             st.hz_retries_left = if ok { 0 } else { 5 };
+            if ok && !msg.contains("already at") && settings.notify_power_mode {
+                (self.cb.notify)(OsdKind::RefreshRate, &format!("{target_hz} Hz"), &settings);
+            }
             actions.push(format!(
                 "[{reason}] hz={target_hz}: {} ({msg})",
                 if ok { "OK" } else { "ERR" }
@@ -236,7 +280,11 @@ impl AutomationEngine {
                     st.last_power_apply = Some(now);
                     if ok {
                         if settings.notify_power_mode && st.last_mode.is_some() {
-                            (self.cb.notify)("Power Mode", power_mode_label(target_mode));
+                            (self.cb.notify)(
+                                OsdKind::from_power_mode(target_mode),
+                                power_mode_label(target_mode),
+                                &settings,
+                            );
                         }
                         st.last_mode = Some(target_mode.to_owned());
                     }
@@ -252,6 +300,7 @@ impl AutomationEngine {
             self.handle_mode_observation(&mut st, &cur_mode, &settings, force);
         }
 
+        self.observe_toggles(&mut st, &settings);
         self.evaluate_custom_rules(&mut st, &settings, bat.ac_online, &mut actions);
         actions
     }
@@ -314,16 +363,16 @@ mod tests {
                 apply_rgb_brightness: Box::new(|_| (true, "ok".to_owned())),
                 read_wifi_ssid: Box::new(|| None),
                 now_hhmm: Box::new(|| 2300),
-                notify: Box::new(move |t, b| {
-                    notes_c.lock().expect("lock").push(format!("{t}:{b}"));
+                notify: Box::new(move |kind, body, _| {
+                    notes_c.lock().expect("lock").push(format!("{kind:?}:{body}"));
                 }),
             },
             Duration::from_millis(600),
         );
 
         engine.apply_current_state("startup", true);
-        // No startup notification, rule fired once
-        assert!(notes.lock().expect("lock").is_empty());
+        // Rule fired once on startup (no spurious power mode startup toast)
+        assert_eq!(*notes.lock().expect("lock"), vec!["Rule:Rule: Gaming"]);
         assert_eq!(rule_bright.load(Ordering::SeqCst), 90);
 
         // Simulate Fn+Q pressing Performance
@@ -332,7 +381,10 @@ mod tests {
             engine.apply_current_state("ac-poll", false);
         }
         assert_eq!(attempts.load(Ordering::SeqCst), 6); // 1 startup + 5 retries max
-        assert_eq!(*notes.lock().expect("lock"), vec!["Power Mode:Performance"]);
+        assert_eq!(
+            *notes.lock().expect("lock"),
+            vec!["Rule:Rule: Gaming", "PowerPerformance:Performance"]
+        );
         // Rule did not refire while process stayed running
         assert_eq!(rule_bright.load(Ordering::SeqCst), 90);
 

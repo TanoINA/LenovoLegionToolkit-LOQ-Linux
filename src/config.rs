@@ -67,6 +67,36 @@ impl Default for AutomationRule {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum OsdPosition {
+    #[default]
+    BottomCenter,
+    BottomRight,
+    TopCenter,
+    TopRight,
+    Center,
+}
+
+impl OsdPosition {
+    pub const ALL: [Self; 5] = [
+        Self::BottomCenter,
+        Self::BottomRight,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::Center,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BottomCenter => "Bottom Center",
+            Self::BottomRight => "Bottom Right",
+            Self::TopCenter => "Top Center",
+            Self::TopRight => "Top Right",
+            Self::Center => "Center",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -80,6 +110,8 @@ pub struct Settings {
     pub battery_power_mode: String,
     pub minimize_to_tray: bool,
     pub notify_power_mode: bool,
+    pub osd_position: OsdPosition,
+    pub osd_duration_ms: u32,
     pub custom_presets: BTreeMap<String, BTreeMap<String, i64>>,
     pub rules: Vec<AutomationRule>,
 }
@@ -97,6 +129,8 @@ impl Default for Settings {
             battery_power_mode: "low-power".to_owned(),
             minimize_to_tray: true,
             notify_power_mode: true,
+            osd_position: OsdPosition::BottomCenter,
+            osd_duration_ms: 2000,
             custom_presets: BTreeMap::new(),
             rules: Vec::new(),
         }

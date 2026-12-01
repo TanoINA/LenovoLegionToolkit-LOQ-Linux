@@ -1,5 +1,6 @@
-//! Background user daemon for persistent refresh rate, Fn+Q notifications & LOQ automation rules.
+//! Background user daemon for persistent refresh rate, Wayland Layer-Shell OSD & LOQ rules.
 
+use std::env;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use llt_loq::config::{Settings, home_dir};
+use llt_loq::config::Settings;
 use llt_loq::daemon_logic::{AutomationCallbacks, AutomationEngine, local_now_hhmm};
 use llt_loq::hardware::{
-    SysfsPaths, read_active_wifi_ssid, send_desktop_notification, set_brightness_percent,
-    set_power_mode, set_refresh_rate_hz, sync_powerprofilesctl,
+    SysfsPaths, read_active_wifi_ssid, set_brightness_percent, set_power_mode, set_refresh_rate_hz,
+    sync_powerprofilesctl,
 };
 use llt_loq::keyboard_rgb::{find_spectrum_hidraw, set_brightness};
+use llt_loq::osd::{OsdNotification, run_osd_overlay, trigger_osd};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -67,13 +69,20 @@ fn watch_login1_resume(engine: Arc<AutomationEngine>, child_holder: Arc<Mutex<Op
 }
 
 fn main() {
+    let args: Vec<String> = env::args().collect();
+    if let Some(json) = args.windows(2).find(|w| w[0] == "--osd").map(|w| w[1].as_str()) {
+        if let Ok(notif) = serde_json::from_str::<OsdNotification>(json) {
+            run_osd_overlay(notif);
+        }
+        return;
+    }
+
     // SAFETY: registering an async-signal-safe atomic store handler for SIGINT/SIGTERM.
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
     }
 
-    let icon_path = home_dir().join(".local/share/llt-loq/assets/logo.png");
     let engine = Arc::new(AutomationEngine::new(
         SysfsPaths::default(),
         AutomationCallbacks {
@@ -94,8 +103,13 @@ fn main() {
             }),
             read_wifi_ssid: Box::new(read_active_wifi_ssid),
             now_hhmm: Box::new(local_now_hhmm),
-            notify: Box::new(move |title, body| {
-                send_desktop_notification(title, body, Some(&icon_path));
+            notify: Box::new(|kind, body, settings| {
+                trigger_osd(&OsdNotification::new(
+                    kind,
+                    body,
+                    settings.osd_position,
+                    settings.osd_duration_ms,
+                ));
             }),
         },
         Duration::from_millis(600),

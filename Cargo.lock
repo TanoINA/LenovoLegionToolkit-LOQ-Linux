@@ -1485,13 +1485,17 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 name = "llt-loq"
 version = "0.2.0"
 dependencies = [
+ "ab_glyph",
  "eframe",
+ "epaint_default_fonts",
  "image",
  "ksni",
  "libc",
  "serde",
  "serde_json",
+ "smithay-client-toolkit 0.19.2",
  "tempfile",
+ "wayland-client",
 ]
 
 [[package]]

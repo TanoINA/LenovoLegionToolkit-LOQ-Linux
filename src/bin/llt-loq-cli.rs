@@ -14,6 +14,7 @@ use llt_loq::keyboard_rgb::{
     SpectrumEffectType, apply_effect, find_spectrum_hidraw, get_profile, reset_profile_default,
     set_brightness, set_profile,
 };
+use llt_loq::osd::{OsdKind, OsdNotification, trigger_osd};
 
 fn parse_power_alias(raw: &str) -> Option<&'static str> {
     match raw {
@@ -160,6 +161,7 @@ fn usage() -> ExitCode {
          max-fan <on|off>\n  \
          screen-off\n  \
          kill-dgpu-apps\n  \
+         osd <quiet|balance|performance|extreme|custom|ac|hz> [text]\n  \
          rgb <off|brightness <0..9>|profile <1..6>|reset [1..6]|static <#RRGGBB>>"
     );
     ExitCode::FAILURE
@@ -213,6 +215,34 @@ fn main() -> ExitCode {
         },
         "screen-off" => turn_off_screen(),
         "kill-dgpu-apps" => kill_dgpu_processes(&SysfsPaths::default()),
+        "osd" => {
+            let Some(kind_arg) = args.get(1).map(String::as_str) else {
+                return usage();
+            };
+            let (kind, default_txt) = match kind_arg {
+                "quiet" => (OsdKind::PowerQuiet, "Quiet"),
+                "balance" => (OsdKind::PowerBalance, "Balance"),
+                "performance" => (OsdKind::PowerPerformance, "Performance"),
+                "extreme" => (OsdKind::PowerExtreme, "Extreme"),
+                "custom" => (OsdKind::PowerCustom, "Custom"),
+                "ac" => (OsdKind::AcConnected, "AC Adapter Connected"),
+                "hz" => (OsdKind::RefreshRate, "144 Hz"),
+                _ => return usage(),
+            };
+            let text = if args.len() > 2 {
+                args[2..].join(" ")
+            } else {
+                default_txt.to_owned()
+            };
+            let settings = Settings::load(None);
+            trigger_osd(&OsdNotification::new(
+                kind,
+                text.clone(),
+                settings.osd_position,
+                settings.osd_duration_ms,
+            ));
+            (true, format!("OSD triggered: {text}"))
+        }
         "rgb" => cmd_rgb(&args[1..]),
         _ => return usage(),
     };
