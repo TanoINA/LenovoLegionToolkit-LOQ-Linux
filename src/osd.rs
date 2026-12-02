@@ -715,26 +715,6 @@ fn run_osd_wayland(initial: &OsdNotification, update_rx: Option<&Receiver<OsdNot
     let mut deadline = Instant::now() + Duration::from_millis(u64::from(initial.duration_ms));
 
     while !app.closed && Instant::now() < deadline {
-        let _ = event_queue.dispatch_pending(&mut app);
-        let _ = conn.flush();
-        if let Some(guard) = conn.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: single valid stack-allocated pollfd with 20ms timeout so auto-close never blocks.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
-            if ready > 0 {
-                let _ = guard.read();
-                let _ = event_queue.dispatch_pending(&mut app);
-            } else {
-                drop(guard);
-            }
-        } else {
-            thread::sleep(Duration::from_millis(20));
-        }
-
         if let Some(rx) = update_rx {
             let mut latest = None;
             while let Ok(next) = rx.try_recv() {
@@ -745,6 +725,26 @@ fn run_osd_wayland(initial: &OsdNotification, update_rx: Option<&Receiver<OsdNot
                 app.apply_notification(&next, &font_bytes);
                 let _ = conn.flush();
             }
+        }
+
+        let _ = event_queue.dispatch_pending(&mut app);
+        let _ = conn.flush();
+        if let Some(guard) = conn.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: single valid stack-allocated pollfd with 10ms timeout so updates and auto-close stay snappy.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 10) };
+            if ready > 0 {
+                let _ = guard.read();
+                let _ = event_queue.dispatch_pending(&mut app);
+            } else {
+                drop(guard);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
