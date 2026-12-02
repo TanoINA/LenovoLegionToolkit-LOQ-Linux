@@ -21,19 +21,20 @@ use ksni::blocking::TrayMethods;
 use llt_loq::VERSION;
 use llt_loq::config::{
     AutomationRule, AutostartMode, OsdPosition, RuleTrigger, Settings, get_autostart_mode,
-    load_rgb_profile, save_rgb_profile, set_autostart_mode,
+    load_rgb_profile, runtime_user_path, save_rgb_profile, set_autostart_mode,
 };
 use llt_loq::hardware::{
-    BatteryInfo, DisplayInfo, DisplayMode, FanCurvePoint, GPU_WORKING_MODES, GpuInfo, GpuState,
+    BatteryInfo, DisplayInfo, DisplayMode, FanCurvePoint, GPU_OC_CORE_MAX, GPU_OC_CORE_MIN,
+    GPU_OC_MEM_MAX, GPU_OC_MEM_MIN, GPU_WORKING_MODES, GpuInfo, GpuOcInfo, GpuState,
     HardwareToggles, MachineInfo, POWER_MODES, SysfsPaths, SystemMetrics, WmiLimit,
     gpu_mode_label, kill_dgpu_processes, power_mode_label, read_battery, read_brightness_percent,
-    read_display_info, read_fan_curve, read_fan_fullspeed, read_gpu_info_ex,
-    read_gpu_working_mode, read_machine_info, read_mic_muted, read_power_mode, read_speaker_state, read_system_metrics,
-    read_toggles, read_wmi_limits, reset_fan_curve_defaults, set_battery_mode,
-    set_brightness_percent, set_custom_limits, set_display_scale, set_fan_curve,
-    set_fan_fullspeed, set_gpu_working_mode, set_mic_muted, set_power_mode,
-    set_refresh_rate_and_persist, set_resolution, set_speaker_muted, set_speaker_volume,
-    set_toggle, turn_off_screen,
+    read_display_info, read_fan_curve, read_fan_fullspeed, read_fan_max_rpm, read_flip_to_start,
+    read_gpu_info_ex, read_gpu_oc_info, read_gpu_working_mode, read_machine_info, read_mic_muted,
+    read_power_mode, read_speaker_state, read_system_metrics, read_toggles, read_wmi_limits,
+    reset_fan_curve_defaults, set_battery_mode, set_brightness_percent, set_custom_limits,
+    set_display_scale, set_fan_curve, set_fan_fullspeed, set_flip_to_start, set_gpu_oc,
+    set_gpu_working_mode, set_mic_muted, set_power_mode, set_refresh_rate_and_persist,
+    set_resolution, set_speaker_muted, set_speaker_volume, set_toggle, turn_off_screen,
 };
 use llt_loq::keyboard_rgb::{
     CLOCKWISE_MODES, DIRECTIONS, SpectrumEffectLayer, SpectrumEffectType, ZONE_24_KEYCODES,
@@ -102,13 +103,18 @@ enum SupervisorCmd {
     Quit,
 }
 
+type AudioSnapshot = (Option<bool>, Option<(u8, bool)>);
+
 struct ActionOutcome {
     ok: bool,
     msg: String,
-    refresh_display: bool,
+    display_update: Option<Option<DisplayInfo>>,
+    audio_update: Option<AudioSnapshot>,
+    daemon_status_update: Option<String>,
+    rgb_zones_update: Option<BTreeMap<u16, [u8; 3]>>,
+    rgb_profile_update: Option<u8>,
+    rgb_brightness_update: Option<u8>,
     refresh_custom: bool,
-    refresh_daemon: bool,
-    refresh_mic: bool,
     clear_wmi_dirty: bool,
     reload_settings: bool,
 }
@@ -118,14 +124,29 @@ impl ActionOutcome {
         Self {
             ok,
             msg,
-            refresh_display: false,
+            display_update: None,
+            audio_update: None,
+            daemon_status_update: None,
+            rgb_zones_update: None,
+            rgb_profile_update: None,
+            rgb_brightness_update: None,
             refresh_custom: false,
-            refresh_daemon: false,
-            refresh_mic: false,
             clear_wmi_dirty: false,
             reload_settings: false,
         }
     }
+}
+
+fn query_daemon_status() -> String {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "llt-loq-daemon.service"])
+        .output()
+        .ok()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if s.is_empty() { "inactive".to_owned() } else { s }
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 struct LltTray {
@@ -153,6 +174,21 @@ impl LltTray {
                 trigger_osd(&OsdNotification::new(
                     OsdKind::from_power_mode(mode),
                     power_mode_label(mode),
+                    settings.osd_position,
+                    settings.osd_duration_ms,
+                ));
+            }
+        });
+    }
+
+    fn apply_battery(&self, mode: &'static str, label: &'static str) {
+        thread::spawn(move || {
+            let settings = Settings::load(None);
+            let (ok, _) = set_battery_mode(mode);
+            if ok && settings.notify_power_mode {
+                trigger_osd(&OsdNotification::new(
+                    OsdKind::AcConnected,
+                    format!("Battery: {label}"),
                     settings.osd_position,
                     settings.osd_duration_ms,
                 ));
@@ -226,8 +262,33 @@ impl ksni::Tray for LltTray {
             }
             .into(),
             StandardItem {
+                label: "Power: Extreme".to_owned(),
+                activate: Box::new(|t: &mut Self| t.apply_power("max-power")),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Power: Custom".to_owned(),
                 activate: Box::new(|t: &mut Self| t.apply_power("custom")),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Battery: Conservation (80%)".to_owned(),
+                activate: Box::new(|t: &mut Self| t.apply_battery("conservation", "Conservation")),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Battery: Normal".to_owned(),
+                activate: Box::new(|t: &mut Self| t.apply_battery("normal", "Normal")),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Battery: Rapid Charge".to_owned(),
+                activate: Box::new(|t: &mut Self| t.apply_battery("rapid", "Rapid Charge")),
                 ..Default::default()
             }
             .into(),
@@ -256,14 +317,7 @@ impl ksni::Tray for LltTray {
 }
 
 fn single_instance_socket_path() -> PathBuf {
-    // SAFETY: getuid() is always safe to call.
-    let uid = unsafe { libc::getuid() };
-    let base = env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join(format!("llt-loq-{uid}.sock"))
+    runtime_user_path("llt-loq", "sock")
 }
 
 fn parse_socket_cmd(raw: &str) -> SupervisorCmd {
@@ -377,10 +431,12 @@ struct LltApp {
 
     last_poll: Instant,
     power_mode: String,
+    power_choices: Vec<String>,
     gpu_working_mode: String,
     metrics: SystemMetrics,
     battery: BatteryInfo,
     toggles: HardwareToggles,
+    flip_to_start: Option<bool>,
     mic_muted: Option<bool>,
     speaker_vol: Option<u8>,
     speaker_muted: Option<bool>,
@@ -409,12 +465,19 @@ struct LltApp {
     rule_name: String,
     rule_trigger_kind: u8,
     rule_trigger_val: String,
+    rule_bat_thresh: u8,
     rule_start_hhmm: String,
     rule_end_hhmm: String,
     rule_power: String,
     rule_hz: u32,
     rule_bright: i32,
     rule_rgb: i32,
+    rule_rgb_prof: u8,
+    rule_bat_mode: String,
+    rule_max_fan: u8,
+    rule_mic_mute: u8,
+    rule_spk_mute: u8,
+    rule_revert: bool,
 
     rgb_dev: Option<PathBuf>,
     rgb_status: String,
@@ -440,7 +503,12 @@ struct LltApp {
     preset_name: String,
     selected_preset: String,
     fan_curve: Vec<FanCurvePoint>,
+    fan_max_rpm: i64,
+    fan_reset_mode: String,
     max_fan: Option<bool>,
+    gpu_oc: GpuOcInfo,
+    gpu_oc_core_mhz: i32,
+    gpu_oc_mem_mhz: i32,
 
     logo_tex: Option<TextureHandle>,
     logo_rgba: Option<(Vec<u8>, u32, u32)>,
@@ -450,6 +518,8 @@ impl LltApp {
     fn new(initial_page: Page, logo_rgba: Option<(Vec<u8>, u32, u32)>) -> Self {
         let paths = SysfsPaths::default();
         let settings = Settings::load(None);
+        let gpu_oc_core_mhz = settings.gpu_oc_core_mhz.clamp(GPU_OC_CORE_MIN, GPU_OC_CORE_MAX);
+        let gpu_oc_mem_mhz = settings.gpu_oc_mem_mhz.clamp(GPU_OC_MEM_MIN, GPU_OC_MEM_MAX);
         let machine = read_machine_info(&paths);
         let (gpu_tx, gpu_rx) = mpsc::channel();
         let (init_tx, init_rx) = mpsc::channel();
@@ -476,10 +546,12 @@ impl LltApp {
             status_ok: true,
             last_poll: Instant::now() - Duration::from_secs(10),
             power_mode: "balanced".to_owned(),
+            power_choices: POWER_MODES.iter().map(|&s| s.to_owned()).collect(),
             gpu_working_mode: "hybrid-auto".to_owned(),
             metrics: SystemMetrics::default(),
             battery: BatteryInfo::default(),
             toggles: HardwareToggles::default(),
+            flip_to_start: None,
             mic_muted: None,
             speaker_vol: None,
             speaker_muted: None,
@@ -504,12 +576,19 @@ impl LltApp {
             rule_name: String::new(),
             rule_trigger_kind: 0,
             rule_trigger_val: String::new(),
+            rule_bat_thresh: 25,
             rule_start_hhmm: "22:00".to_owned(),
             rule_end_hhmm: "06:00".to_owned(),
             rule_power: String::new(),
             rule_hz: 0,
             rule_bright: -1,
             rule_rgb: -1,
+            rule_rgb_prof: 0,
+            rule_bat_mode: String::new(),
+            rule_max_fan: 0,
+            rule_mic_mute: 0,
+            rule_spk_mute: 0,
+            rule_revert: true,
             rgb_dev: None,
             rgb_status: "Checking HID device...".to_owned(),
             rgb_brightness: 5,
@@ -533,7 +612,12 @@ impl LltApp {
             preset_name: String::new(),
             selected_preset: String::new(),
             fan_curve: Vec::new(),
+            fan_max_rpm: 10_000,
+            fan_reset_mode: "balanced".to_owned(),
             max_fan: None,
+            gpu_oc: GpuOcInfo::default(),
+            gpu_oc_core_mhz,
+            gpu_oc_mem_mhz,
             logo_tex: None,
             logo_rgba,
         }
@@ -555,39 +639,28 @@ impl LltApp {
         self.status_text = format!("{}{}", if ok { "OK: " } else { "Error: " }, msg.into());
     }
 
-    fn refresh_audio(&mut self) {
-        self.mic_muted = read_mic_muted();
-        if let Some((vol, muted)) = read_speaker_state() {
-            self.speaker_vol = Some(vol.min(100));
-            self.speaker_muted = Some(muted);
-        } else {
-            self.speaker_vol = None;
-            self.speaker_muted = None;
+    /// Reloads latest settings.json from disk before mutating and saving, preventing a stale GUI
+    /// window from overwriting Tray or CLI changes (e.g. refresh rate persistence).
+    fn update_settings_on_disk(&mut self, ok_msg: &str, mutate: impl FnOnce(&mut Settings)) {
+        let mut latest = Settings::load(None);
+        mutate(&mut latest);
+        match latest.save(None) {
+            Ok(_) => {
+                self.settings = latest;
+                self.set_status(ok_msg, true);
+            }
+            Err(e) => self.set_status(e, false),
         }
     }
 
-    fn refresh_all(&mut self, ctx: &egui::Context) {
-        // Fast sysfs reads run inline; slow subprocess/HID probes run off the UI thread so Frame 1 is instant.
-        self.refresh_telemetry(ctx, true);
-        self.brightness_pct = read_brightness_percent(&self.paths);
-        self.refresh_custom_page();
-        self.autostart = get_autostart_mode(None);
-
+    fn spawn_async_bundle_refresh(&self, ctx: &egui::Context) {
         let tx = self.init_tx.clone();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
             let display = read_display_info();
             let mic_muted = read_mic_muted();
             let speaker = read_speaker_state();
-            let daemon_status = Command::new("systemctl")
-                .args(["--user", "is-active", "llt-loq-daemon.service"])
-                .output()
-                .ok()
-                .map(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-                    if s.is_empty() { "inactive".to_owned() } else { s }
-                })
-                .unwrap_or_else(|| "unknown".to_owned());
+            let daemon_status = query_daemon_status();
             let st = find_spectrum_hidraw();
             let rgb_dev = st.hidraw_path.filter(|_| st.readable_writable);
             let (rgb_brightness, rgb_profile, rgb_zones) = if let Some(ref dev) = rgb_dev {
@@ -614,16 +687,27 @@ impl LltApp {
         });
     }
 
+    fn refresh_all(&mut self, ctx: &egui::Context) {
+        // Fast sysfs reads run inline; slow subprocess/HID probes run off the UI thread so Frame 1 is instant.
+        self.refresh_telemetry(ctx, true);
+        self.brightness_pct = read_brightness_percent(&self.paths);
+        self.refresh_custom_page();
+        self.autostart = get_autostart_mode(None);
+        self.spawn_async_bundle_refresh(ctx);
+    }
+
     fn refresh_telemetry(&mut self, ctx: &egui::Context, force_pmon: bool) {
         self.last_poll = Instant::now();
-        let (pm, _) = read_power_mode(&self.paths);
+        let (pm, choices) = read_power_mode(&self.paths);
         self.power_mode = pm;
+        self.power_choices = choices;
         if let Some(gm) = read_gpu_working_mode(&self.paths) {
             gm.clone_into(&mut self.gpu_working_mode);
         }
         self.metrics = read_system_metrics(&self.paths);
         self.battery = read_battery(&self.paths);
         self.toggles = read_toggles(&self.paths);
+        self.flip_to_start = read_flip_to_start(&self.paths);
         if !self.brightness_dragging {
             self.brightness_pct = read_brightness_percent(&self.paths);
         }
@@ -655,6 +739,7 @@ impl LltApp {
     }
 
     fn refresh_custom_page(&mut self) {
+        self.settings = Settings::load(None);
         self.wmi_limits = read_wmi_limits(&self.paths);
         for lim in &self.wmi_limits {
             if !self.wmi_dirty.contains(lim.key) {
@@ -673,7 +758,13 @@ impl LltApp {
             self.selected_preset.clear();
         }
         self.fan_curve = read_fan_curve(&self.paths);
+        self.fan_max_rpm = read_fan_max_rpm(&self.paths);
         self.max_fan = read_fan_fullspeed(&self.paths);
+        self.gpu_oc = read_gpu_oc_info(&self.paths);
+        if self.gpu_oc.enabled {
+            self.gpu_oc_core_mhz = self.gpu_oc.core_offset_mhz.clamp(GPU_OC_CORE_MIN, GPU_OC_CORE_MAX);
+            self.gpu_oc_mem_mhz = self.gpu_oc.mem_offset_mhz.clamp(GPU_OC_MEM_MIN, GPU_OC_MEM_MAX);
+        }
     }
 
     fn poll_rgb_zones_async(&mut self, ctx: &egui::Context) {
@@ -691,42 +782,6 @@ impl LltApp {
             let _ = tx.send(zones);
             ctx_c.request_repaint();
         });
-    }
-
-    fn poll_rgb_zones_now(&mut self) {
-        if let Some(ref dev) = self.rgb_dev
-            && let Ok(zones) = get_zone_states(dev)
-            && !zones.is_empty()
-        {
-            self.rgb_zone_colors = zones;
-        }
-    }
-
-    fn refresh_rgb_status(&mut self) {
-        let st = find_spectrum_hidraw();
-        self.rgb_status = st.reason;
-        self.rgb_dev = st.hidraw_path.filter(|_| st.readable_writable);
-        if let Some(ref dev) = self.rgb_dev {
-            if let Ok(b) = get_brightness(dev) {
-                self.rgb_brightness = b.min(9);
-            }
-            if let Ok(p) = get_profile(dev) {
-                self.rgb_profile = p;
-            }
-            self.poll_rgb_zones_now();
-        }
-    }
-
-    fn refresh_daemon_status(&mut self) {
-        self.daemon_status = Command::new("systemctl")
-            .args(["--user", "is-active", "llt-loq-daemon.service"])
-            .output()
-            .ok()
-            .map(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-                if s.is_empty() { "inactive".to_owned() } else { s }
-            })
-            .unwrap_or_else(|| "unknown".to_owned());
     }
 
     fn available_hz(&self) -> Vec<u32> {
@@ -751,7 +806,7 @@ impl LltApp {
             ActionOutcome {
                 ok,
                 msg,
-                refresh_display: true,
+                display_update: Some(read_display_info()),
                 reload_settings: ok,
                 ..ActionOutcome::simple(ok, String::new())
             }
@@ -764,13 +819,17 @@ impl LltApp {
         let paths = self.paths.clone();
         self.run_bg_action(ctx, "Running Quick Action...", move || {
             let mut results: Vec<(bool, String)> = Vec::new();
+            let mut rgb_br_upd = None;
             match preset {
                 "battery_saver" => {
                     results.push(set_power_mode("low-power", sync_quiet));
                     results.push(set_refresh_rate_and_persist(60, &paths));
                     if let Some(ref dev) = rgb_dev {
                         match set_brightness(dev, 0) {
-                            Ok(()) => results.push((true, "RGB Off".to_owned())),
+                            Ok(()) => {
+                                rgb_br_upd = Some(0);
+                                results.push((true, "RGB Off".to_owned()));
+                            }
                             Err(e) => results.push((false, format!("RGB: {e}"))),
                         }
                     }
@@ -795,7 +854,8 @@ impl LltApp {
             ActionOutcome {
                 ok: all_ok,
                 msg: if summary.is_empty() { "Done".to_owned() } else { summary },
-                refresh_display: true,
+                display_update: Some(read_display_info()),
+                rgb_brightness_update: rgb_br_upd,
                 reload_settings: true,
                 ..ActionOutcome::simple(all_ok, String::new())
             }
@@ -820,10 +880,23 @@ impl LltApp {
     }
 
     fn save_settings(&mut self) {
-        match self.settings.save(None) {
-            Ok(_) => self.set_status("Action settings saved", true),
-            Err(e) => self.set_status(e, false),
-        }
+        let snapshot = self.settings.clone();
+        self.update_settings_on_disk("Action settings saved", move |latest| {
+            // Preserve custom_presets & GPU OC offsets modified elsewhere; update Actions fields cleanly.
+            latest.automation_enabled = snapshot.automation_enabled;
+            latest.persist_refresh_rate = snapshot.persist_refresh_rate;
+            latest.ac_refresh_rate_hz = snapshot.ac_refresh_rate_hz;
+            latest.battery_refresh_rate_hz = snapshot.battery_refresh_rate_hz;
+            latest.sync_quiet_power_saver = snapshot.sync_quiet_power_saver;
+            latest.auto_power_mode = snapshot.auto_power_mode;
+            latest.ac_power_mode = snapshot.ac_power_mode;
+            latest.battery_power_mode = snapshot.battery_power_mode;
+            latest.minimize_to_tray = snapshot.minimize_to_tray;
+            latest.notify_power_mode = snapshot.notify_power_mode;
+            latest.osd_position = snapshot.osd_position;
+            latest.osd_duration_ms = snapshot.osd_duration_ms;
+            latest.rules = snapshot.rules;
+        });
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -943,16 +1016,17 @@ impl LltApp {
             // Left Column: Power + Input & Privacy
             cols[0].label(RichText::new("Power").size(17.0).strong());
 
-            let mut next_pm: Option<&'static str> = None;
+            let mut next_pm: Option<String> = None;
             let mut open_custom = false;
+            let pm_choices = self.power_choices.clone();
             control_card(&mut cols[0], Some("gauge"), "Power Mode", "Change performance mode (also synced with Fn+Q).", 205.0, |ui| {
                 egui::ComboBox::from_id_salt("dash_pm")
                     .width(126.0)
                     .selected_text(power_mode_label(&self.power_mode))
                     .show_ui(ui, |ui| {
-                        for &m in &POWER_MODES {
-                            if ui.selectable_label(self.power_mode == m, power_mode_label(m)).clicked() {
-                                next_pm = Some(m);
+                        for m in &pm_choices {
+                            if ui.selectable_label(self.power_mode == *m, power_mode_label(m)).clicked() {
+                                next_pm = Some(m.clone());
                             }
                         }
                     });
@@ -963,7 +1037,7 @@ impl LltApp {
             if let Some(m) = next_pm {
                 let sync_quiet = self.settings.sync_quiet_power_saver;
                 self.run_bg_action(ctx, "Applying power mode...", move || {
-                    let (ok, msg) = set_power_mode(m, sync_quiet);
+                    let (ok, msg) = set_power_mode(&m, sync_quiet);
                     ActionOutcome::simple(ok, msg)
                 });
             }
@@ -1024,6 +1098,28 @@ impl LltApp {
                 }
             }
 
+            if let Some(mut fts) = self.flip_to_start {
+                let mut fts_toggled = false;
+                control_card(
+                    &mut cols[0],
+                    Some("display"),
+                    "Flip to Start",
+                    "Automatically power on the laptop when opening the lid (UEFI FBSWIF).",
+                    56.0,
+                    |ui| {
+                        if toggle_switch(ui, &mut fts).changed() {
+                            fts_toggled = true;
+                        }
+                    },
+                );
+                if fts_toggled {
+                    self.run_bg_action(ctx, "Updating Flip to Start...", move || {
+                        let (ok, msg) = set_flip_to_start(fts);
+                        ActionOutcome::simple(ok, msg)
+                    });
+                }
+            }
+
             let mut mic_on = self.mic_muted.is_some_and(|m| !m);
             let mut mic_toggled = false;
             control_card(&mut cols[0], Some("mic"), "Microphone", "Mute or unmute the default PipeWire microphone.", 56.0, |ui| {
@@ -1039,7 +1135,7 @@ impl LltApp {
                     ActionOutcome {
                         ok,
                         msg,
-                        refresh_mic: true,
+                        audio_update: Some((read_mic_muted(), read_speaker_state())),
                         ..ActionOutcome::simple(ok, String::new())
                     }
                 });
@@ -1202,7 +1298,7 @@ impl LltApp {
                     ActionOutcome {
                         ok,
                         msg,
-                        refresh_display: true,
+                        display_update: Some(read_display_info()),
                         ..ActionOutcome::simple(ok, String::new())
                     }
                 });
@@ -1213,7 +1309,7 @@ impl LltApp {
                     ActionOutcome {
                         ok,
                         msg,
-                        refresh_display: true,
+                        display_update: Some(read_display_info()),
                         ..ActionOutcome::simple(ok, String::new())
                     }
                 });
@@ -1280,7 +1376,7 @@ impl LltApp {
                     ActionOutcome {
                         ok,
                         msg,
-                        refresh_mic: true,
+                        audio_update: Some((read_mic_muted(), read_speaker_state())),
                         ..ActionOutcome::simple(ok, String::new())
                     }
                 });
@@ -1291,7 +1387,7 @@ impl LltApp {
                     ActionOutcome {
                         ok,
                         msg,
-                        refresh_mic: true,
+                        audio_update: Some((read_mic_muted(), read_speaker_state())),
                         ..ActionOutcome::simple(ok, String::new())
                     }
                 });
@@ -1378,14 +1474,15 @@ impl LltApp {
         }
 
         let avail_hz = self.available_hz();
-        control_card(ui, Some("battery"), "When AC power adapter is connected", "Target refresh rate and optional power mode on charger.", 340.0, |ui| {
+        let pm_choices = self.power_choices.clone();
+        control_card(ui, Some("battery"), "When AC power adapter is connected", "Target refresh rate and optional power mode on charger (AC or USB-C PD).", 340.0, |ui| {
             egui::ComboBox::from_id_salt("act_ac_pm")
                 .width(116.0)
                 .selected_text(power_mode_label(&self.settings.ac_power_mode))
                 .show_ui(ui, |ui| {
-                    for &m in &POWER_MODES {
-                        if ui.selectable_label(self.settings.ac_power_mode == m, power_mode_label(m)).clicked() {
-                            m.clone_into(&mut self.settings.ac_power_mode);
+                    for m in &pm_choices {
+                        if ui.selectable_label(self.settings.ac_power_mode == *m, power_mode_label(m)).clicked() {
+                            self.settings.ac_power_mode.clone_from(m);
                             dirty = true;
                         }
                     }
@@ -1410,9 +1507,9 @@ impl LltApp {
                 .width(116.0)
                 .selected_text(power_mode_label(&self.settings.battery_power_mode))
                 .show_ui(ui, |ui| {
-                    for &m in &POWER_MODES {
-                        if ui.selectable_label(self.settings.battery_power_mode == m, power_mode_label(m)).clicked() {
-                            m.clone_into(&mut self.settings.battery_power_mode);
+                    for m in &pm_choices {
+                        if ui.selectable_label(self.settings.battery_power_mode == *m, power_mode_label(m)).clicked() {
+                            self.settings.battery_power_mode.clone_from(m);
                             dirty = true;
                         }
                     }
@@ -1533,18 +1630,28 @@ impl LltApp {
             ui.set_width(rules_w);
             ui.label(RichText::new("Custom Automation Rules").size(14.0).strong());
             ui.label(
-                RichText::new("Edge-triggered rules evaluated by llt-loq-daemon (Process, Wi-Fi SSID, AC/Battery, or Time Window).")
+                RichText::new("Edge-triggered rules with optional auto-revert evaluated by llt-loq-daemon.")
                     .size(11.5)
                     .color(TEXT_MUTED),
             );
             ui.add_space(6.0);
 
-            let trig_labels = ["Process Running", "Wi-Fi Connected", "On AC Power", "On Battery", "Time Window"];
+            let trig_labels = [
+                "Process Running",
+                "Wi-Fi Connected",
+                "On AC Power",
+                "On Battery",
+                "Time Window",
+                "Battery <= %",
+                "External Display",
+                "Lid Closed",
+            ];
+            let tri_labels = ["—", "On", "Off"];
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.rule_name).desired_width(115.0).hint_text("Rule name"));
                 egui::ComboBox::from_id_salt("rule_trig_kind")
                     .width(126.0)
-                    .selected_text(trig_labels[self.rule_trigger_kind.min(4) as usize])
+                    .selected_text(trig_labels[self.rule_trigger_kind.min(7) as usize])
                     .show_ui(ui, |ui| {
                         for (i, lbl) in trig_labels.iter().enumerate() {
                             ui.selectable_value(&mut self.rule_trigger_kind, i as u8, *lbl);
@@ -1552,7 +1659,7 @@ impl LltApp {
                     });
                 match self.rule_trigger_kind {
                     0 => {
-                        ui.add(egui::TextEdit::singleline(&mut self.rule_trigger_val).desired_width(120.0).hint_text("e.g. steam"));
+                        ui.add(egui::TextEdit::singleline(&mut self.rule_trigger_val).desired_width(125.0).hint_text("e.g. Cyberpunk2077.exe"));
                     }
                     1 => {
                         ui.add(egui::TextEdit::singleline(&mut self.rule_trigger_val).desired_width(120.0).hint_text("Wi-Fi SSID"));
@@ -1562,6 +1669,9 @@ impl LltApp {
                         ui.label("-");
                         ui.add(egui::TextEdit::singleline(&mut self.rule_end_hhmm).desired_width(52.0).hint_text("06:00"));
                     }
+                    5 => {
+                        ui.add(egui::DragValue::new(&mut self.rule_bat_thresh).range(5..=95).suffix("%"));
+                    }
                     _ => {}
                 }
                 egui::ComboBox::from_id_salt("rule_pm")
@@ -1569,8 +1679,8 @@ impl LltApp {
                     .selected_text(if self.rule_power.is_empty() { "Power: —" } else { power_mode_label(&self.rule_power) })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.rule_power, String::new(), "Power: —");
-                        for &m in &POWER_MODES {
-                            ui.selectable_value(&mut self.rule_power, m.to_owned(), power_mode_label(m));
+                        for m in &pm_choices {
+                            ui.selectable_value(&mut self.rule_power, m.clone(), power_mode_label(m));
                         }
                     });
                 egui::ComboBox::from_id_salt("rule_hz")
@@ -1590,6 +1700,54 @@ impl LltApp {
                 ui.add(egui::DragValue::new(&mut self.rule_rgb).range(-1..=9).custom_formatter(|v, _| {
                     if v < 0.0 { "—".to_owned() } else { format!("{}", v as i32) }
                 }));
+                egui::ComboBox::from_id_salt("rule_rgb_prof")
+                    .width(82.0)
+                    .selected_text(if self.rule_rgb_prof == 0 { "RGB P: —".to_owned() } else { format!("RGB P{}", self.rule_rgb_prof) })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.rule_rgb_prof, 0, "RGB P: —");
+                        for p in 1..=6u8 {
+                            ui.selectable_value(&mut self.rule_rgb_prof, p, format!("Profile {p}"));
+                        }
+                    });
+                egui::ComboBox::from_id_salt("rule_bat_mode")
+                    .width(96.0)
+                    .selected_text(match self.rule_bat_mode.as_str() {
+                        "conservation" => "Bat: 80%",
+                        "normal" => "Bat: Norm",
+                        "rapid" => "Bat: Rapid",
+                        _ => "Bat: —",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.rule_bat_mode, String::new(), "Bat: —");
+                        ui.selectable_value(&mut self.rule_bat_mode, "conservation".to_owned(), "Conservation");
+                        ui.selectable_value(&mut self.rule_bat_mode, "normal".to_owned(), "Normal");
+                        ui.selectable_value(&mut self.rule_bat_mode, "rapid".to_owned(), "Rapid Charge");
+                    });
+                egui::ComboBox::from_id_salt("rule_mf")
+                    .width(86.0)
+                    .selected_text(format!("MaxFan: {}", tri_labels[self.rule_max_fan.min(2) as usize]))
+                    .show_ui(ui, |ui| {
+                        for (i, l) in tri_labels.iter().enumerate() {
+                            ui.selectable_value(&mut self.rule_max_fan, i as u8, format!("MaxFan: {l}"));
+                        }
+                    });
+                egui::ComboBox::from_id_salt("rule_mic")
+                    .width(78.0)
+                    .selected_text(match self.rule_mic_mute { 1 => "Mic: Mute", 2 => "Mic: On", _ => "Mic: —" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.rule_mic_mute, 0, "Mic: —");
+                        ui.selectable_value(&mut self.rule_mic_mute, 1, "Mic: Mute");
+                        ui.selectable_value(&mut self.rule_mic_mute, 2, "Mic: On");
+                    });
+                egui::ComboBox::from_id_salt("rule_spk")
+                    .width(82.0)
+                    .selected_text(match self.rule_spk_mute { 1 => "Spk: Mute", 2 => "Spk: On", _ => "Spk: —" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.rule_spk_mute, 0, "Spk: —");
+                        ui.selectable_value(&mut self.rule_spk_mute, 1, "Spk: Mute");
+                        ui.selectable_value(&mut self.rule_spk_mute, 2, "Spk: On");
+                    });
+                ui.checkbox(&mut self.rule_revert, "Revert on exit");
 
                 if ui.add(primary_button("Add Rule")).clicked() {
                     let parse_hhmm = |s: &str| -> Option<u16> {
@@ -1609,15 +1767,26 @@ impl LltApp {
                         }
                         2 => Ok(RuleTrigger::OnAc),
                         3 => Ok(RuleTrigger::OnBattery),
-                        _ => match (parse_hhmm(&self.rule_start_hhmm), parse_hhmm(&self.rule_end_hhmm)) {
+                        4 => match (parse_hhmm(&self.rule_start_hhmm), parse_hhmm(&self.rule_end_hhmm)) {
                             (Some(s), Some(e)) => Ok(RuleTrigger::TimeWindow { start_hhmm: s, end_hhmm: e }),
                             _ => Err("Use HH:MM time format (e.g. 22:00)"),
                         },
+                        5 => Ok(RuleTrigger::BatteryBelow(self.rule_bat_thresh)),
+                        6 => Ok(RuleTrigger::ExternalDisplayConnected),
+                        _ => Ok(RuleTrigger::LidClosed),
                     };
-                    let has_action = !self.rule_power.is_empty() || self.rule_hz > 0 || self.rule_bright >= 0 || self.rule_rgb >= 0;
+                    let has_action = !self.rule_power.is_empty()
+                        || self.rule_hz > 0
+                        || self.rule_bright >= 0
+                        || self.rule_rgb >= 0
+                        || self.rule_rgb_prof > 0
+                        || !self.rule_bat_mode.is_empty()
+                        || self.rule_max_fan > 0
+                        || self.rule_mic_mute > 0
+                        || self.rule_spk_mute > 0;
                     match trigger_res {
                         Err(err) => self.set_status(err, false),
-                        Ok(_) if !has_action => self.set_status("Pick at least one action (Power, Hz, Brightness, or RGB)", false),
+                        Ok(_) if !has_action => self.set_status("Pick at least one action", false),
                         Ok(trigger) => {
                             let name = if self.rule_name.trim().is_empty() {
                                 trigger.label()
@@ -1632,6 +1801,12 @@ impl LltApp {
                                 refresh_rate_hz: (self.rule_hz > 0).then_some(self.rule_hz),
                                 brightness_pct: (self.rule_bright >= 0).then_some(self.rule_bright as u8),
                                 rgb_brightness: (self.rule_rgb >= 0).then_some(self.rule_rgb as u8),
+                                rgb_profile: (self.rule_rgb_prof > 0).then_some(self.rule_rgb_prof),
+                                battery_mode: (!self.rule_bat_mode.is_empty()).then(|| self.rule_bat_mode.clone()),
+                                max_fan: match self.rule_max_fan { 1 => Some(true), 2 => Some(false), _ => None },
+                                mic_muted: match self.rule_mic_mute { 1 => Some(true), 2 => Some(false), _ => None },
+                                speaker_muted: match self.rule_spk_mute { 1 => Some(true), 2 => Some(false), _ => None },
+                                revert_on_exit: self.rule_revert,
                             });
                             self.rule_name.clear();
                             self.rule_trigger_val.clear();
@@ -1645,7 +1820,7 @@ impl LltApp {
                 ui.add_space(6.0);
                 let mut remove_idx: Option<usize> = None;
                 for (i, rule) in self.settings.rules.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.checkbox(&mut rule.enabled, "").changed() {
                             dirty = true;
                         }
@@ -1663,6 +1838,24 @@ impl LltApp {
                         }
                         if let Some(rgb) = rule.rgb_brightness {
                             acts.push(format!("RGB={rgb}"));
+                        }
+                        if let Some(p) = rule.rgb_profile {
+                            acts.push(format!("RGB P{p}"));
+                        }
+                        if let Some(ref bm) = rule.battery_mode {
+                            acts.push(format!("Bat={bm}"));
+                        }
+                        if let Some(mf) = rule.max_fan {
+                            acts.push(format!("MaxFan={}", if mf { "On" } else { "Off" }));
+                        }
+                        if let Some(mm) = rule.mic_muted {
+                            acts.push(format!("Mic={}", if mm { "Mute" } else { "On" }));
+                        }
+                        if let Some(sm) = rule.speaker_muted {
+                            acts.push(format!("Spk={}", if sm { "Mute" } else { "On" }));
+                        }
+                        if rule.revert_on_exit {
+                            acts.push("Revert".to_owned());
                         }
                         ui.label(RichText::new(acts.join(", ")).size(11.5).color(TEXT_MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1704,14 +1897,14 @@ impl LltApp {
                 ActionOutcome {
                     ok,
                     msg,
-                    refresh_daemon: true,
+                    daemon_status_update: Some(query_daemon_status()),
                     ..ActionOutcome::simple(ok, String::new())
                 }
             });
         }
     }
 
-    fn draw_keyboard(&mut self, ui: &mut egui::Ui) {
+    fn draw_keyboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Keyboard Backlight").size(24.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1729,20 +1922,25 @@ impl LltApp {
             }
         });
         if apply_bright {
-            if let Some(ref dev) = self.rgb_dev {
-                match set_brightness(dev, self.rgb_brightness) {
-                    Ok(()) => {
-                        self.set_status(format!("RGB brightness set to {}", self.rgb_brightness), true);
-                        self.poll_rgb_zones_now();
-                    }
-                    Err(e) => self.set_status(e, false),
-                }
+            if let Some(dev) = self.rgb_dev.clone() {
+                let level = self.rgb_brightness;
+                self.run_bg_action(ctx, &format!("Setting RGB brightness to {level}..."), move || match set_brightness(&dev, level) {
+                    Ok(()) => ActionOutcome {
+                        ok: true,
+                        msg: format!("RGB brightness set to {level}"),
+                        rgb_brightness_update: Some(level),
+                        rgb_zones_update: get_zone_states(&dev).ok(),
+                        ..ActionOutcome::simple(true, String::new())
+                    },
+                    Err(e) => ActionOutcome::simple(false, e),
+                });
             } else {
                 self.set_status("Keyboard HID permission required", false);
             }
         }
 
         // 6 Profile buttons
+        let mut next_profile: Option<u8> = None;
         ui.columns(6, |cols| {
             for p in 1..=6u8 {
                 let active = self.rgb_profile == p;
@@ -1753,22 +1951,30 @@ impl LltApp {
                     egui::Button::new(&label)
                 };
                 let col = &mut cols[(p - 1) as usize];
-                if col.add_sized([col.available_width(), 32.0], btn).clicked()
-                    && let Some(ref dev) = self.rgb_dev
-                {
-                    match set_profile(dev, p) {
-                        Ok(()) => {
-                            self.rgb_profile = p;
-                            self.set_status(format!("RGB profile switched to {p}"), true);
-                            self.poll_rgb_zones_now();
-                        }
-                        Err(e) => self.set_status(e, false),
-                    }
+                if col.add_sized([col.available_width(), 32.0], btn).clicked() {
+                    next_profile = Some(p);
                 }
             }
         });
+        if let Some(p) = next_profile {
+            if let Some(dev) = self.rgb_dev.clone() {
+                self.run_bg_action(ctx, &format!("Switching RGB profile to {p}..."), move || match set_profile(&dev, p) {
+                    Ok(()) => ActionOutcome {
+                        ok: true,
+                        msg: format!("RGB profile switched to {p}"),
+                        rgb_profile_update: Some(p),
+                        rgb_zones_update: get_zone_states(&dev).ok(),
+                        ..ActionOutcome::simple(true, String::new())
+                    },
+                    Err(e) => ActionOutcome::simple(false, e),
+                });
+            } else {
+                self.set_status("Keyboard HID permission required", false);
+            }
+        }
 
         ui.add_space(4.0);
+        let mut trigger_reset = false;
         ui.horizontal_top(|ui| {
             let canvas_w = (ui.available_width() - 122.0).max(260.0);
             ui.allocate_ui(Vec2::new(canvas_w, 204.0), |ui| {
@@ -1782,24 +1988,36 @@ impl LltApp {
                     self.rgb_selected.clear();
                 }
                 if ui.add_sized([110.0, 30.0], egui::Button::new("Reset Default")).clicked() {
-                    if let Some(ref dev) = self.rgb_dev {
-                        match reset_profile_default(dev, self.rgb_profile) {
-                            Ok(()) => {
-                                self.set_status(format!("Reset RGB profile {} to default", self.rgb_profile), true);
-                                self.poll_rgb_zones_now();
-                            }
-                            Err(e) => self.set_status(e, false),
-                        }
-                    } else {
-                        self.set_status("Keyboard HID permission required", false);
-                    }
+                    trigger_reset = true;
                 }
                 ui.add_space(6.0);
                 ui.label(RichText::new(format!("{} / 24 zones", self.rgb_selected.len())).size(11.5).color(TEXT_MUTED));
             });
         });
+        if trigger_reset {
+            if let Some(dev) = self.rgb_dev.clone() {
+                let prof = self.rgb_profile;
+                self.run_bg_action(ctx, &format!("Resetting RGB profile {prof}..."), move || {
+                    match reset_profile_default(&dev, prof) {
+                        Ok(()) => ActionOutcome {
+                            ok: true,
+                            msg: format!("Reset RGB profile {prof} to default"),
+                            rgb_zones_update: get_zone_states(&dev).ok(),
+                            ..ActionOutcome::simple(true, String::new())
+                        },
+                        Err(e) => ActionOutcome::simple(false, e),
+                    }
+                });
+            } else {
+                self.set_status("Keyboard HID permission required", false);
+            }
+        }
 
         ui.add_space(6.0);
+        let mut trigger_apply_single = false;
+        let mut trigger_rgb_off = false;
+        let mut trigger_apply_stack = false;
+        let mut trigger_load_json = false;
         let kb_card_w = (ui.available_width() - 32.0).max(300.0);
         card_frame().show(ui, |ui| {
             ui.set_width(kb_card_w);
@@ -1862,32 +2080,10 @@ impl LltApp {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(primary_button("Apply Effect")).clicked() {
-                        if let Some(ref dev) = self.rgb_dev {
-                            let layer = self.current_rgb_layer();
-                            let zcount = layer.keycodes.len();
-                            let eff_lbl = layer.effect_type.label();
-                            match apply_effects(dev, &[layer], Some(self.rgb_profile)) {
-                                Ok(()) => {
-                                    self.set_status(format!("Applied {eff_lbl} to {zcount} zone(s)"), true);
-                                    self.poll_rgb_zones_now();
-                                }
-                                Err(e) => self.set_status(e, false),
-                            }
-                        } else {
-                            self.set_status("Run install-system-integration.sh for RGB udev permission", false);
-                        }
+                        trigger_apply_single = true;
                     }
-                    if ui.button("Off").clicked()
-                        && let Some(ref dev) = self.rgb_dev
-                    {
-                        self.rgb_brightness = 0;
-                        match set_brightness(dev, 0) {
-                            Ok(()) => {
-                                self.set_status("RGB brightness set to 0", true);
-                                self.poll_rgb_zones_now();
-                            }
-                            Err(e) => self.set_status(e, false),
-                        }
+                    if ui.button("Off").clicked() {
+                        trigger_rgb_off = true;
                     }
                 });
             });
@@ -1905,19 +2101,7 @@ impl LltApp {
                     }
                 }
                 if ui.button("Apply Stack").clicked() {
-                    if self.rgb_layers.is_empty() {
-                        self.set_status("Add at least 1 layer first", false);
-                    } else if let Some(ref dev) = self.rgb_dev {
-                        match apply_effects(dev, &self.rgb_layers, Some(self.rgb_profile)) {
-                            Ok(()) => {
-                                self.set_status(format!("Applied {} RGB layer(s)", self.rgb_layers.len()), true);
-                                self.poll_rgb_zones_now();
-                            }
-                            Err(e) => self.set_status(e, false),
-                        }
-                    } else {
-                        self.set_status("Keyboard HID permission required", false);
-                    }
+                    trigger_apply_stack = true;
                 }
                 if ui.button("Clear Layers").clicked() {
                     self.rgb_layers.clear();
@@ -1935,33 +2119,7 @@ impl LltApp {
                     }
                 }
                 if ui.button("Load JSON").clicked() {
-                    match load_rgb_profile(self.rgb_profile, None) {
-                        Ok(layers) if !layers.is_empty() => {
-                            if let Some(first) = layers.first() {
-                                self.rgb_effect = first.effect_type;
-                                self.rgb_speed = first.speed.clamp(1, 3);
-                                self.rgb_direction = first.direction;
-                                self.rgb_clockwise = first.clockwise;
-                                if !first.colors.is_empty() {
-                                    self.rgb_colors = first.colors.iter().copied().take(4).collect();
-                                }
-                            }
-                            self.rgb_layers = layers;
-                            if let Some(ref dev) = self.rgb_dev {
-                                match apply_effects(dev, &self.rgb_layers, Some(self.rgb_profile)) {
-                                    Ok(()) => {
-                                        self.set_status(format!("Loaded & applied RGB profile {}", self.rgb_profile), true);
-                                        self.poll_rgb_zones_now();
-                                    }
-                                    Err(e) => self.set_status(e, false),
-                                }
-                            } else {
-                                self.set_status(format!("Loaded {} layer(s) into stack", self.rgb_layers.len()), true);
-                            }
-                        }
-                        Ok(_) => self.set_status("Saved RGB profile is empty", false),
-                        Err(e) => self.set_status(e, false),
-                    }
+                    trigger_load_json = true;
                 }
                 let layer_summary = if self.rgb_layers.is_empty() {
                     "Layers: 0 (use Add Layer to combine effects across zones)".to_owned()
@@ -1977,6 +2135,101 @@ impl LltApp {
                 ui.label(RichText::new(layer_summary).size(11.5).color(TEXT_MUTED));
             });
         });
+
+        if trigger_apply_single {
+            if let Some(dev) = self.rgb_dev.clone() {
+                let layer = self.current_rgb_layer();
+                let zcount = layer.keycodes.len();
+                let eff_lbl = layer.effect_type.label();
+                let prof = self.rgb_profile;
+                self.run_bg_action(ctx, &format!("Applying {eff_lbl}..."), move || {
+                    match apply_effects(&dev, &[layer], Some(prof)) {
+                        Ok(()) => ActionOutcome {
+                            ok: true,
+                            msg: format!("Applied {eff_lbl} to {zcount} zone(s)"),
+                            rgb_zones_update: get_zone_states(&dev).ok(),
+                            ..ActionOutcome::simple(true, String::new())
+                        },
+                        Err(e) => ActionOutcome::simple(false, e),
+                    }
+                });
+            } else {
+                self.set_status("Run install-system-integration.sh for RGB udev permission", false);
+            }
+        }
+        if trigger_rgb_off {
+            if let Some(dev) = self.rgb_dev.clone() {
+                self.rgb_brightness = 0;
+                self.run_bg_action(ctx, "Turning off RGB...", move || match set_brightness(&dev, 0) {
+                    Ok(()) => ActionOutcome {
+                        ok: true,
+                        msg: "RGB brightness set to 0".to_owned(),
+                        rgb_brightness_update: Some(0),
+                        rgb_zones_update: get_zone_states(&dev).ok(),
+                        ..ActionOutcome::simple(true, String::new())
+                    },
+                    Err(e) => ActionOutcome::simple(false, e),
+                });
+            } else {
+                self.set_status("Keyboard HID permission required", false);
+            }
+        }
+        if trigger_apply_stack {
+            if self.rgb_layers.is_empty() {
+                self.set_status("Add at least 1 layer first", false);
+            } else if let Some(dev) = self.rgb_dev.clone() {
+                let layers = self.rgb_layers.clone();
+                let count = layers.len();
+                let prof = self.rgb_profile;
+                self.run_bg_action(ctx, "Applying RGB layer stack...", move || {
+                    match apply_effects(&dev, &layers, Some(prof)) {
+                        Ok(()) => ActionOutcome {
+                            ok: true,
+                            msg: format!("Applied {count} RGB layer(s)"),
+                            rgb_zones_update: get_zone_states(&dev).ok(),
+                            ..ActionOutcome::simple(true, String::new())
+                        },
+                        Err(e) => ActionOutcome::simple(false, e),
+                    }
+                });
+            } else {
+                self.set_status("Keyboard HID permission required", false);
+            }
+        }
+        if trigger_load_json {
+            match load_rgb_profile(self.rgb_profile, None) {
+                Ok(layers) if !layers.is_empty() => {
+                    if let Some(first) = layers.first() {
+                        self.rgb_effect = first.effect_type;
+                        self.rgb_speed = first.speed.clamp(1, 3);
+                        self.rgb_direction = first.direction;
+                        self.rgb_clockwise = first.clockwise;
+                        if !first.colors.is_empty() {
+                            self.rgb_colors = first.colors.iter().copied().take(4).collect();
+                        }
+                    }
+                    self.rgb_layers = layers.clone();
+                    if let Some(dev) = self.rgb_dev.clone() {
+                        let prof = self.rgb_profile;
+                        self.run_bg_action(ctx, &format!("Applying loaded RGB profile {prof}..."), move || {
+                            match apply_effects(&dev, &layers, Some(prof)) {
+                                Ok(()) => ActionOutcome {
+                                    ok: true,
+                                    msg: format!("Loaded & applied RGB profile {prof}"),
+                                    rgb_zones_update: get_zone_states(&dev).ok(),
+                                    ..ActionOutcome::simple(true, String::new())
+                                },
+                                Err(e) => ActionOutcome::simple(false, e),
+                            }
+                        });
+                    } else {
+                        self.set_status(format!("Loaded {} layer(s) into stack", self.rgb_layers.len()), true);
+                    }
+                }
+                Ok(_) => self.set_status("Saved RGB profile is empty", false),
+                Err(e) => self.set_status(e, false),
+            }
+        }
     }
 
     fn draw_custom(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2044,10 +2297,12 @@ impl LltApp {
                     if name.is_empty() {
                         self.set_status("Enter a preset name first", false);
                     } else {
-                        self.settings.custom_presets.insert(name.clone(), self.wmi_values.clone());
-                        let _ = self.settings.save(None);
-                        self.selected_preset.clone_from(&name);
-                        self.set_status(format!("Saved preset '{name}'"), true);
+                        let vals = self.wmi_values.clone();
+                        let key = name.clone();
+                        self.update_settings_on_disk(&format!("Saved preset '{name}'"), move |s| {
+                            s.custom_presets.insert(key, vals);
+                        });
+                        self.selected_preset = name;
                     }
                 }
                 egui::ComboBox::from_id_salt("preset_cb")
@@ -2069,46 +2324,78 @@ impl LltApp {
                 }
                 if ui.button("Delete").clicked()
                     && !self.selected_preset.is_empty()
-                    && self.settings.custom_presets.remove(&self.selected_preset).is_some()
+                    && self.settings.custom_presets.contains_key(&self.selected_preset)
                 {
                     let removed = std::mem::take(&mut self.selected_preset);
-                    let _ = self.settings.save(None);
+                    let rm_key = removed.clone();
+                    self.update_settings_on_disk(&format!("Deleted preset '{removed}'"), move |s| {
+                        s.custom_presets.remove(&rm_key);
+                    });
                     self.refresh_custom_page();
-                    self.set_status(format!("Deleted preset '{removed}'"), true);
                 }
             });
         });
 
         ui.add_space(8.0);
+        let fan_max = self.fan_max_rpm.max(1);
         card_frame().show(ui, |ui| {
             ui.set_width(custom_w);
             ui.label(RichText::new("10-Point Fan Curve (legion_hwmon)").size(14.0).strong());
+            ui.label(
+                RichText::new(format!(
+                    "PWM 0..255 maps linearly to 0..{fan_max} RPM in legion_laptop (physical LOQ fans peak around ~5000 RPM)."
+                ))
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
             ui.add_space(6.0);
-            egui::Grid::new("fan_curve_grid").num_columns(4).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+            egui::Grid::new("fan_curve_grid").num_columns(5).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
                 ui.label(RichText::new("Point").strong());
-                ui.label(RichText::new("Temp (°C)").strong());
-                ui.label(RichText::new("Fan 1 (PWM)").strong());
-                ui.label(RichText::new("Fan 2 (PWM)").strong());
+                ui.label(RichText::new("CPU (°C)").strong());
+                ui.label(RichText::new("GPU (°C)").strong());
+                ui.label(RichText::new("Fan 1 (PWM / ~RPM)").strong());
+                ui.label(RichText::new("Fan 2 (PWM / ~RPM)").strong());
                 ui.end_row();
 
                 for pt in &mut self.fan_curve {
+                    let mut gpu_t = pt.gpu_temp_c.unwrap_or(pt.temp_c);
+                    let rpm1 = (pt.fan1_rpm * fan_max + 127) / 255;
+                    let rpm2 = (pt.fan2_rpm * fan_max + 127) / 255;
                     ui.label(format!("#{}", pt.index));
                     ui.add(egui::DragValue::new(&mut pt.temp_c).range(0..=110));
-                    ui.add(egui::DragValue::new(&mut pt.fan1_rpm).range(0..=255).speed(1));
-                    ui.add(egui::DragValue::new(&mut pt.fan2_rpm).range(0..=255).speed(1));
+                    if ui.add(egui::DragValue::new(&mut gpu_t).range(0..=110)).changed() {
+                        pt.gpu_temp_c = Some(gpu_t);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut pt.fan1_rpm).range(0..=255).speed(1));
+                        ui.label(RichText::new(format!("~{rpm1} RPM")).size(11.0).color(TEXT_MUTED));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut pt.fan2_rpm).range(0..=255).speed(1));
+                        ui.label(RichText::new(format!("~{rpm2} RPM")).size(11.0).color(TEXT_MUTED));
+                    });
                     ui.end_row();
                 }
             });
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Reload from EC").clicked() {
                     self.fan_curve = read_fan_curve(&self.paths);
                     self.set_status("Reloaded fan curve from EC", true);
                 }
+                egui::ComboBox::from_id_salt("fan_reset_mode")
+                    .width(108.0)
+                    .selected_text(power_mode_label(&self.fan_reset_mode))
+                    .show_ui(ui, |ui| {
+                        for m in ["low-power", "balanced", "performance", "custom"] {
+                            ui.selectable_value(&mut self.fan_reset_mode, m.to_owned(), power_mode_label(m));
+                        }
+                    });
                 if ui.button("Reset to Defaults").clicked() {
-                    self.run_bg_action(ctx, "Resetting fan curve to defaults...", || {
-                        let (ok, msg) = reset_fan_curve_defaults("balanced");
+                    let target_mode = self.fan_reset_mode.clone();
+                    self.run_bg_action(ctx, "Resetting fan curve to defaults...", move || {
+                        let (ok, msg) = reset_fan_curve_defaults(&target_mode);
                         ActionOutcome {
                             ok,
                             msg,
@@ -2126,6 +2413,70 @@ impl LltApp {
                 }
             });
         });
+
+        if self.gpu_oc.supported {
+            ui.add_space(8.0);
+            let mut apply_oc: Option<(bool, i32, i32)> = None;
+            card_frame().show(ui, |ui| {
+                ui.set_width(custom_w);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Discrete GPU Overclock (BIOS + NVML)").size(14.0).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let badge = if self.gpu_oc.enabled {
+                            format!("Active ({:+} / {:+} MHz)", self.gpu_oc.core_offset_mhz, self.gpu_oc.mem_offset_mhz)
+                        } else {
+                            "Disabled".to_owned()
+                        };
+                        ui.label(RichText::new(badge).size(11.5).color(TEXT_MUTED));
+                    });
+                });
+                ui.label(
+                    RichText::new("Applies Lenovo BIOS gpu_oc flag and NVIDIA NVML clock offsets (clamped safely to hardware limits).")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("gpu_oc_grid").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
+                    ui.label(format!("Core Clock Offset ({GPU_OC_CORE_MIN}..+{GPU_OC_CORE_MAX} MHz):"));
+                    ui.spacing_mut().slider_width = 240.0;
+                    ui.add(egui::Slider::new(&mut self.gpu_oc_core_mhz, GPU_OC_CORE_MIN..=GPU_OC_CORE_MAX).show_value(false));
+                    ui.label(format!("{:+} MHz", self.gpu_oc_core_mhz));
+                    ui.end_row();
+
+                    ui.label(format!("VRAM Clock Offset ({GPU_OC_MEM_MIN}..+{GPU_OC_MEM_MAX} MHz):"));
+                    ui.spacing_mut().slider_width = 240.0;
+                    ui.add(egui::Slider::new(&mut self.gpu_oc_mem_mhz, GPU_OC_MEM_MIN..=GPU_OC_MEM_MAX).show_value(false));
+                    ui.label(format!("{:+} MHz", self.gpu_oc_mem_mhz));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("Apply GPU OC")).clicked() {
+                        apply_oc = Some((true, self.gpu_oc_core_mhz, self.gpu_oc_mem_mhz));
+                    }
+                    if ui.button("Disable / Reset 0 MHz").clicked() {
+                        self.gpu_oc_core_mhz = 0;
+                        self.gpu_oc_mem_mhz = 0;
+                        apply_oc = Some((false, 0, 0));
+                    }
+                });
+            });
+            if let Some((en, core, mem)) = apply_oc {
+                self.update_settings_on_disk("Saved GPU OC offsets", move |s| {
+                    s.gpu_oc_core_mhz = core;
+                    s.gpu_oc_mem_mhz = mem;
+                });
+                self.run_bg_action(ctx, if en { "Applying GPU Overclock..." } else { "Disabling GPU Overclock..." }, move || {
+                    let (ok, msg) = set_gpu_oc(en, core, mem);
+                    ActionOutcome {
+                        ok,
+                        msg,
+                        refresh_custom: true,
+                        ..ActionOutcome::simple(ok, String::new())
+                    }
+                });
+            }
+        }
 
         ui.add_space(8.0);
         let mut mf = self.max_fan.unwrap_or(false);
@@ -2295,17 +2646,35 @@ impl eframe::App for LltApp {
             if outcome.reload_settings {
                 self.settings = Settings::load(None);
             }
-            if outcome.refresh_display {
-                self.display = read_display_info();
+            if let Some(disp) = outcome.display_update {
+                self.display = disp;
+            }
+            if let Some((mic, spk)) = outcome.audio_update {
+                self.mic_muted = mic;
+                if let Some((vol, muted)) = spk {
+                    self.speaker_vol = Some(vol.min(100));
+                    self.speaker_muted = Some(muted);
+                } else {
+                    self.speaker_vol = None;
+                    self.speaker_muted = None;
+                }
+            }
+            if let Some(st) = outcome.daemon_status_update {
+                self.daemon_status = st;
+            }
+            if let Some(br) = outcome.rgb_brightness_update {
+                self.rgb_brightness = br;
+            }
+            if let Some(prof) = outcome.rgb_profile_update {
+                self.rgb_profile = prof;
+            }
+            if let Some(zones) = outcome.rgb_zones_update
+                && !zones.is_empty()
+            {
+                self.rgb_zone_colors = zones;
             }
             if outcome.refresh_custom {
                 self.refresh_custom_page();
-            }
-            if outcome.refresh_daemon {
-                self.refresh_daemon_status();
-            }
-            if outcome.refresh_mic {
-                self.refresh_audio();
             }
             self.set_status(outcome.msg, outcome.ok);
             self.refresh_telemetry(ctx, false);
@@ -2363,10 +2732,10 @@ impl eframe::App for LltApp {
                             match p {
                                 Page::Actions => {
                                     self.settings = Settings::load(None);
-                                    self.refresh_daemon_status();
                                     self.autostart = get_autostart_mode(None);
+                                    self.spawn_async_bundle_refresh(ctx);
                                 }
-                                Page::Keyboard => self.refresh_rgb_status(),
+                                Page::Keyboard => self.spawn_async_bundle_refresh(ctx),
                                 Page::Custom => self.refresh_custom_page(),
                                 _ => {}
                             }
@@ -2405,7 +2774,7 @@ impl eframe::App for LltApp {
                     Page::Dashboard => self.draw_dashboard(ui, ctx),
                     Page::Battery => self.draw_battery(ui),
                     Page::Actions => self.draw_actions(ui, ctx),
-                    Page::Keyboard => self.draw_keyboard(ui),
+                    Page::Keyboard => self.draw_keyboard(ui, ctx),
                     Page::Custom => self.draw_custom(ui, ctx),
                     Page::About => self.draw_about(ui),
                 });

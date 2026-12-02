@@ -1,9 +1,10 @@
 //! Background user daemon for persistent refresh rate, Wayland Layer-Shell OSD & LOQ rules.
 
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -14,10 +15,13 @@ use std::time::{Duration, Instant, SystemTime};
 use llt_loq::config::{Settings, default_config_path};
 use llt_loq::daemon_logic::{AutomationCallbacks, AutomationEngine, local_now_hhmm};
 use llt_loq::hardware::{
-    SysfsPaths, read_active_wifi_ssid, set_brightness_percent, set_power_mode, set_refresh_rate_hz,
-    sync_powerprofilesctl,
+    DisplayMode, SysfsPaths, read_active_wifi_ssid, read_display_info, read_mic_muted,
+    read_speaker_state, set_battery_mode, set_brightness_percent, set_fan_fullspeed, set_mic_muted,
+    set_power_mode, set_refresh_rate_hz, set_speaker_muted, sync_powerprofilesctl,
 };
-use llt_loq::keyboard_rgb::{find_spectrum_hidraw, set_brightness};
+use llt_loq::keyboard_rgb::{
+    find_spectrum_hidraw, get_brightness, get_profile, set_brightness, set_profile,
+};
 use llt_loq::osd::{OsdNotification, run_osd_overlay, trigger_osd};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -121,26 +125,74 @@ fn is_relevant_uevent(raw: &[u8]) -> bool {
         "platform-profile" => true,
         "power_supply" => {
             ps_type.eq_ignore_ascii_case("Mains")
+                || ps_type.to_ascii_uppercase().starts_with("USB")
                 || has_online
                 || devpath.contains("/ACAD")
                 || devpath.contains("/AC0")
                 || devpath.contains("/ADP")
                 || devpath.contains("ucsi-source-psy")
         }
+        "drm" => true,
         "platform" => devpath.contains("legion") || devpath.contains("VPC2004"),
         "leds" => devpath.contains("fnlock"),
         _ => false,
     }
 }
 
+fn open_nonblock_ro(path: &std::path::Path) -> Option<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()
+}
+
+fn drain_fd_nonblock(fd: libc::c_int) -> usize {
+    let mut buf = [0u8; 512];
+    let mut total = 0usize;
+    for _ in 0..32 {
+        // SAFETY: reading from our own O_NONBLOCK fd into a valid stack buffer.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    total
+}
+
+fn find_ideapad_hotkey_input(paths: &SysfsPaths) -> Option<PathBuf> {
+    let input_dir = paths.root.join("sys/class/input");
+    let entries = fs::read_dir(input_dir).ok()?;
+    let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    dirs.sort();
+    for entry in dirs {
+        let Some(fname) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("event") {
+            continue;
+        }
+        if let Ok(name) = fs::read_to_string(entry.join("device/name"))
+            && name.trim().eq_ignore_ascii_case("Ideapad extra buttons")
+        {
+            return Some(PathBuf::from("/dev/input").join(fname));
+        }
+    }
+    None
+}
+
 struct KernelEventWatcher {
     netlink_fd: Option<libc::c_int>,
     sysfs_files: Vec<File>,
+    rfkill_file: Option<File>,
+    hotkey_file: Option<File>,
 }
 
 impl KernelEventWatcher {
     fn new(paths: &SysfsPaths) -> Self {
-        let candidates: [PathBuf; 7] = [
+        // Only register sysfs attributes whose kernel drivers actually invoke sysfs_notify().
+        let candidates: [PathBuf; 3] = [
             paths.platform_profile(),
             paths
                 .root
@@ -148,10 +200,6 @@ impl KernelEventWatcher {
             paths
                 .root
                 .join("sys/class/leds/platform::fnlock/brightness_hw_changed"),
-            paths.ideapad().join("fn_lock"),
-            paths.ideapad().join("camera_power"),
-            paths.legion().join("touchpad"),
-            paths.legion().join("winkey"),
         ];
 
         let mut sysfs_files = Vec::new();
@@ -162,15 +210,28 @@ impl KernelEventWatcher {
             }
         }
 
+        let rfkill_file = open_nonblock_ro(&paths.root.join("dev/rfkill")).inspect(|f| {
+            // Drain initial rfkill state snapshot so poll() only wakes on future toggles.
+            let _ = drain_fd_nonblock(f.as_raw_fd());
+        });
+
+        let hotkey_file = find_ideapad_hotkey_input(paths)
+            .and_then(|p| open_nonblock_ro(&p))
+            .inspect(|f| {
+                let _ = drain_fd_nonblock(f.as_raw_fd());
+            });
+
         Self {
             netlink_fd: open_uevent_socket(),
             sysfs_files,
+            rfkill_file,
+            hotkey_file,
         }
     }
 
     fn wait(&self, pipe_read_fd: libc::c_int, max_wait: Duration) -> WakeReason {
         let deadline = Instant::now() + max_wait;
-        let mut pollfds = Vec::with_capacity(2 + self.sysfs_files.len());
+        let mut pollfds = Vec::with_capacity(4 + self.sysfs_files.len());
         let mut uevent_buf = [0u8; 4096];
 
         loop {
@@ -199,6 +260,30 @@ impl KernelEventWatcher {
                 let idx = pollfds.len();
                 pollfds.push(libc::pollfd {
                     fd: nl_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                Some(idx)
+            } else {
+                None
+            };
+
+            let rfkill_idx = if let Some(ref rf) = self.rfkill_file {
+                let idx = pollfds.len();
+                pollfds.push(libc::pollfd {
+                    fd: rf.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                Some(idx)
+            } else {
+                None
+            };
+
+            let hotkey_idx = if let Some(ref hk) = self.hotkey_file {
+                let idx = pollfds.len();
+                pollfds.push(libc::pollfd {
+                    fd: hk.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 });
@@ -246,6 +331,22 @@ impl KernelEventWatcher {
                     acknowledge_sysfs_fd(pfd.fd);
                     hw_event = true;
                 }
+            }
+
+            if let Some(idx) = rfkill_idx
+                && (pollfds[idx].revents & libc::POLLIN) != 0
+                && drain_fd_nonblock(pollfds[idx].fd) > 0
+            {
+                hw_event = true;
+            }
+
+            if let Some(idx) = hotkey_idx
+                && (pollfds[idx].revents & libc::POLLIN) != 0
+                && drain_fd_nonblock(pollfds[idx].fd) > 0
+            {
+                // Brief 25ms settle so EC/PipeWire registers hotkey toggle before we read sysfs.
+                thread::sleep(Duration::from_millis(25));
+                hw_event = true;
             }
 
             if let Some(idx) = nl_idx
@@ -407,7 +508,35 @@ fn main() {
                     None => (false, st.reason),
                 }
             }),
+            apply_rgb_profile: Box::new(|prof| {
+                let st = find_spectrum_hidraw();
+                match st.hidraw_path.filter(|_| st.readable_writable) {
+                    Some(dev) => match set_profile(&dev, prof) {
+                        Ok(()) => (true, format!("RGB profile {prof}")),
+                        Err(e) => (false, e),
+                    },
+                    None => (false, st.reason),
+                }
+            }),
+            apply_battery_mode: Box::new(set_battery_mode),
+            apply_max_fan: Box::new(set_fan_fullspeed),
+            apply_mic_muted: Box::new(set_mic_muted),
+            apply_speaker_muted: Box::new(set_speaker_muted),
             read_wifi_ssid: Box::new(read_active_wifi_ssid),
+            read_mic_muted: Box::new(read_mic_muted),
+            read_speaker_muted: Box::new(|| read_speaker_state().map(|(_, m)| m)),
+            read_rgb_state: Box::new(|| {
+                let st = find_spectrum_hidraw();
+                let dev = st.hidraw_path.filter(|_| st.readable_writable)?;
+                let br = get_brightness(&dev).ok()?.min(9);
+                let prof = get_profile(&dev).ok()?;
+                Some((br, prof))
+            }),
+            read_current_hz: Box::new(|| {
+                read_display_info()
+                    .and_then(|d| d.current_mode)
+                    .map(|m| DisplayMode::rounded_hz(&m))
+            }),
             now_hhmm: Box::new(local_now_hhmm),
             notify: Box::new(|kind, body, settings| {
                 trigger_osd(&OsdNotification::new(
@@ -433,9 +562,11 @@ fn main() {
 
     let hw_watcher = KernelEventWatcher::new(&SysfsPaths::default());
     eprintln!(
-        "llt-loq-daemon event watcher ready (netlink={}, sysfs_watches={})",
+        "llt-loq-daemon event watcher ready (netlink={}, sysfs_watches={}, rfkill={}, hotkeys={})",
         hw_watcher.netlink_fd.is_some(),
-        hw_watcher.sysfs_files.len()
+        hw_watcher.sysfs_files.len(),
+        hw_watcher.rfkill_file.is_some(),
+        hw_watcher.hotkey_file.is_some()
     );
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -488,5 +619,41 @@ mod tests {
 
         let usb_mouse = b"change@/devices/pci0000:00/usb1/1-2\0SUBSYSTEM=usb\0DEVPATH=/devices/pci0000:00/usb1/1-2\0";
         assert!(!is_relevant_uevent(usb_mouse));
+
+        let usbc_pd = b"change@/devices/platform/USBC000:00/power_supply/ucsi-source-psy-USBC000:001\0SUBSYSTEM=power_supply\0DEVPATH=/devices/platform/USBC000:00/power_supply/ucsi-source-psy-USBC000:001\0POWER_SUPPLY_TYPE=USB\0";
+        assert!(is_relevant_uevent(usbc_pd));
+
+        let drm = b"change@/devices/pci0000:00/drm/card1\0SUBSYSTEM=drm\0DEVPATH=/devices/pci0000:00/drm/card1\0";
+        assert!(is_relevant_uevent(drm));
+    }
+
+    #[test]
+    fn watcher_wakes_on_signal_pipe_and_respects_timeout() {
+        let watcher = KernelEventWatcher {
+            netlink_fd: None,
+            sysfs_files: Vec::new(),
+            rfkill_file: None,
+            hotkey_file: None,
+        };
+        let (r, w) = create_signal_pipe().expect("pipe");
+
+        let t0 = Instant::now();
+        assert_eq!(watcher.wait(r, Duration::from_millis(40)), WakeReason::Timeout);
+        assert!(t0.elapsed() >= Duration::from_millis(30));
+
+        let b = [1u8];
+        // SAFETY: writing 1 byte to our own test pipe fd.
+        unsafe {
+            let _ = libc::write(w, b.as_ptr().cast(), 1);
+        }
+        let t1 = Instant::now();
+        assert_eq!(watcher.wait(r, Duration::from_secs(2)), WakeReason::Stop);
+        assert!(t1.elapsed() < Duration::from_millis(200));
+
+        // SAFETY: closing test pipe fds.
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
     }
 }

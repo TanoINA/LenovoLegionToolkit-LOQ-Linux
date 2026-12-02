@@ -63,13 +63,14 @@ polkit.addRule(function(action, subject) {
 EOF
 echo "[3/5] Installed Polkit policy & local wheel rule"
 
-# 4. Install udev rule for 24-zone Spectrum RGB keyboard (ITE 048D:C693)
+# 4. Install udev rules for 24-zone Spectrum RGB keyboard (ITE 048D:C693) and Ideapad hotkey input
 sudo tee /etc/udev/rules.d/60-loq-15irx10-rgb.rules >/dev/null <<'EOF'
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="c693", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Ideapad extra buttons", TAG+="uaccess"
 EOF
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=hidraw
-echo "[4/5] Installed udev uaccess rule for ITE 8258 RGB keyboard (048D:C693)"
+sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=input
+echo "[4/5] Installed udev uaccess rules for ITE 8258 RGB keyboard & Ideapad hotkeys"
 
 # 5. Install KDE desktop entry & user systemd daemon
 mkdir -p "${HOME}/.local/share/applications" "${HOME}/.config/systemd/user"

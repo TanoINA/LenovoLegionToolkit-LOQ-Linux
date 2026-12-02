@@ -5,10 +5,11 @@ use std::process::ExitCode;
 use llt_loq::config::Settings;
 use llt_loq::hardware::{
     GpuState, SysfsPaths, gpu_mode_label, kill_dgpu_processes, power_mode_label, read_battery,
-    read_display_info, read_gpu_info, read_gpu_working_mode, read_machine_info, read_power_mode,
-    read_system_metrics, set_battery_mode, set_brightness_percent, set_fan_fullspeed,
-    set_gpu_working_mode, set_power_mode, set_refresh_rate_and_persist, set_speaker_muted,
-    set_speaker_volume, turn_off_screen,
+    read_display_info, read_flip_to_start, read_gpu_info, read_gpu_oc_info, read_gpu_working_mode,
+    read_machine_info, read_power_mode, read_system_metrics, set_battery_mode,
+    set_brightness_percent, set_fan_fullspeed, set_flip_to_start, set_gpu_oc, set_gpu_working_mode,
+    set_power_mode, set_refresh_rate_and_persist, set_speaker_muted, set_speaker_volume,
+    turn_off_screen,
 };
 use llt_loq::keyboard_rgb::{
     SpectrumEffectType, apply_effect, find_spectrum_hidraw, get_profile, reset_profile_default,
@@ -93,6 +94,18 @@ fn cmd_status() -> ExitCode {
     {
         println!("Display     : {} {}x{}@{}Hz", d.output_name, cm.width, cm.height, cm.rounded_hz());
     }
+    if let Some(fts) = read_flip_to_start(&paths) {
+        println!("Flip2Start  : {}", if fts { "Enabled" } else { "Disabled" });
+    }
+    let oc = read_gpu_oc_info(&paths);
+    if oc.supported {
+        println!(
+            "GPU OC      : {} (Core {:+} MHz, VRAM {:+} MHz)",
+            if oc.enabled { "Enabled" } else { "Disabled" },
+            oc.core_offset_mhz,
+            oc.mem_offset_mhz,
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -158,10 +171,12 @@ fn usage() -> ExitCode {
          brightness <0..100>\n  \
          speaker <mute|unmute|<0..100>>\n  \
          gpu-mode <hybrid|hybrid-igpu|hybrid-auto|dgpu>\n  \
+         gpu-oc <off|on [core_mhz] [mem_mhz]>\n  \
+         flip-to-start <on|off>\n  \
          max-fan <on|off>\n  \
          screen-off\n  \
          kill-dgpu-apps\n  \
-         osd <quiet|balance|performance|extreme|custom|ac|hz> [text]\n  \
+         osd <quiet|balance|performance|extreme|custom|ac|hz|mic|airplane> [text]\n  \
          rgb <off|brightness <0..9>|profile <1..6>|reset [1..6]|static <#RRGGBB>>"
     );
     ExitCode::FAILURE
@@ -208,6 +223,32 @@ fn main() -> ExitCode {
             Some(m @ ("hybrid" | "hybrid-igpu" | "hybrid-auto" | "dgpu")) => set_gpu_working_mode(m),
             _ => return usage(),
         },
+        "gpu-oc" => match args.get(1).map(String::as_str) {
+            Some("off") => set_gpu_oc(false, 0, 0),
+            Some("on") => {
+                let core = match args.get(2) {
+                    Some(s) => match s.parse::<i32>() {
+                        Ok(v) => v,
+                        Err(_) => return usage(),
+                    },
+                    None => 0,
+                };
+                let mem = match args.get(3) {
+                    Some(s) => match s.parse::<i32>() {
+                        Ok(v) => v,
+                        Err(_) => return usage(),
+                    },
+                    None => 0,
+                };
+                set_gpu_oc(true, core, mem)
+            }
+            _ => return usage(),
+        },
+        "flip-to-start" => match args.get(1).map(String::as_str) {
+            Some("on") => set_flip_to_start(true),
+            Some("off") => set_flip_to_start(false),
+            _ => return usage(),
+        },
         "max-fan" => match args.get(1).map(String::as_str) {
             Some("on") => set_fan_fullspeed(true),
             Some("off") => set_fan_fullspeed(false),
@@ -227,6 +268,8 @@ fn main() -> ExitCode {
                 "custom" => (OsdKind::PowerCustom, "Custom"),
                 "ac" => (OsdKind::AcConnected, "AC Adapter Connected"),
                 "hz" => (OsdKind::RefreshRate, "144 Hz"),
+                "mic" => (OsdKind::MicOff, "Microphone Muted"),
+                "airplane" => (OsdKind::AirplaneOn, "Airplane Mode On"),
                 _ => return usage(),
             };
             let text = if args.len() > 2 {

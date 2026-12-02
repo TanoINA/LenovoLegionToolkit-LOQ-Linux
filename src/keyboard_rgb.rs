@@ -39,11 +39,13 @@ pub enum SpectrumEffectType {
     ColorPulse = 4,
     ColorWave = 5,
     Smooth = 6,
+    AudioRipple = 9,
+    AudioBounce = 10,
     Always = 11,
 }
 
 impl SpectrumEffectType {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Always,
         Self::RainbowWave,
         Self::SpiralRainbow,
@@ -51,6 +53,8 @@ impl SpectrumEffectType {
         Self::ColorWave,
         Self::ColorChange,
         Self::Smooth,
+        Self::AudioBounce,
+        Self::AudioRipple,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -62,6 +66,8 @@ impl SpectrumEffectType {
             Self::ColorWave => "Color Wave",
             Self::ColorChange => "Color Change",
             Self::Smooth => "Smooth",
+            Self::AudioBounce => "Audio Bounce",
+            Self::AudioRipple => "Audio Ripple",
         }
     }
 
@@ -70,6 +76,10 @@ impl SpectrumEffectType {
             self,
             Self::Always | Self::ColorChange | Self::ColorPulse | Self::ColorWave | Self::Smooth
         )
+    }
+
+    pub const fn is_all_lights_effect(self) -> bool {
+        matches!(self, Self::AudioBounce | Self::AudioRipple)
     }
 }
 
@@ -150,12 +160,17 @@ pub fn build_effects_report(profile: u8, layers: &[SpectrumEffectLayer]) -> Resu
         if layer.colors.len() > 4 {
             return Err("maximum 4 colors allowed per RGB effect layer".to_owned());
         }
-        let keys: &[u16] = if layer.keycodes.is_empty() {
+        let keys: &[u16] = if layer.effect_type.is_all_lights_effect() || layer.keycodes.is_empty() {
             &[ALL_LIGHTS_KEYCODE]
         } else {
             &layer.keycodes
         };
-        let color_mode = if !layer.colors.is_empty() {
+        let colors: &[[u8; 3]] = if layer.effect_type.supports_color_mode() {
+            &layer.colors
+        } else {
+            &[]
+        };
+        let color_mode = if !colors.is_empty() {
             2
         } else if layer.effect_type.supports_color_mode() {
             1
@@ -197,8 +212,8 @@ pub fn build_effects_report(profile: u8, layers: &[SpectrumEffectLayer]) -> Resu
             0x06,
             0x00,
         ]);
-        body.push(layer.colors.len() as u8);
-        for [r, g, b] in &layer.colors {
+        body.push(colors.len() as u8);
+        for [r, g, b] in colors {
             body.extend_from_slice(&[*r, *g, *b]);
         }
         body.push(keys.len() as u8);
@@ -313,7 +328,10 @@ pub fn apply_effects(dev_path: &Path, layers: &[SpectrumEffectLayer], profile: O
         .iter()
         .map(|l| {
             let mut copy = l.clone();
-            if copy.keycodes.is_empty() {
+            if copy.effect_type.is_all_lights_effect() {
+                copy.keycodes = vec![ALL_LIGHTS_KEYCODE];
+                copy.colors.clear();
+            } else if copy.keycodes.is_empty() {
                 copy.keycodes = ZONE_24_KEYCODES.to_vec();
             }
             copy
@@ -470,6 +488,18 @@ mod tests {
             7
         ];
         assert!(build_effects_report(1, &seven_layers).is_err());
+
+        // AudioBounce & AudioRipple are all-lights effects (0x0065) with color_mode=0
+        let bounce = build_effects_report(
+            1,
+            &[SpectrumEffectLayer::new(SpectrumEffectType::AudioBounce, vec![[255, 0, 0]], 2, vec![1, 2])],
+        )
+        .expect("bounce");
+        assert_eq!(bounce[10], SpectrumEffectType::AudioBounce as u8);
+        assert_eq!(bounce[18], 0); // color_mode = None
+        assert_eq!(bounce[21], 0); // 0 colors
+        assert_eq!(bounce[22], 1); // 1 keycode (ALL_LIGHTS_KEYCODE)
+        assert_eq!(u16::from_le_bytes([bounce[23], bounce[24]]), ALL_LIGHTS_KEYCODE);
     }
 
     #[test]

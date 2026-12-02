@@ -152,6 +152,19 @@ impl SysfsPaths {
     pub fn backlight(&self) -> PathBuf {
         self.root.join("sys/class/backlight")
     }
+    pub fn flip_to_start(&self) -> PathBuf {
+        self.root
+            .join("sys/firmware/efi/efivars/FBSWIF-d743491e-f484-4952-a87d-8d5dd189b70c")
+    }
+    pub fn leds(&self) -> PathBuf {
+        self.root.join("sys/class/leds")
+    }
+    pub fn rfkill(&self) -> PathBuf {
+        self.root.join("sys/class/rfkill")
+    }
+    pub fn drm(&self) -> PathBuf {
+        self.root.join("sys/class/drm")
+    }
 }
 
 pub fn read_text(path: &Path) -> Option<String> {
@@ -198,32 +211,37 @@ impl BatteryInfo {
     }
 }
 
-static AC_ONLINE_PATH_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static AC_ONLINE_PATHS_CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
 static NVIDIA_PCI_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
 static NVIDIA_RTD3_CACHE: OnceLock<String> = OnceLock::new();
 
-/// Fast single-file AC adapter check for background daemon polling (avoids 10+ battery sysfs reads).
-pub fn read_ac_online(paths: &SysfsPaths) -> bool {
-    if paths.root == Path::new("/") {
-        let cached = AC_ONLINE_PATH_CACHE.get_or_init(|| find_ac_online_path(paths));
-        return cached.as_ref().and_then(|p| read_int(p)) == Some(1);
-    }
-    find_ac_online_path(paths)
-        .as_ref()
-        .and_then(|p| read_int(p))
-        == Some(1)
+fn is_external_power_type(supply_type: &str) -> bool {
+    supply_type == "Mains" || supply_type.starts_with("USB")
 }
 
-fn find_ac_online_path(paths: &SysfsPaths) -> Option<PathBuf> {
-    let entries = fs::read_dir(paths.power_supply()).ok()?;
+/// Fast external power check covering both slim-tip AC (`Mains`) and USB-C PD (`USB*`) supplies.
+pub fn read_ac_online(paths: &SysfsPaths) -> bool {
+    if paths.root == Path::new("/") {
+        let cached = AC_ONLINE_PATHS_CACHE.get_or_init(|| find_ac_online_paths(paths));
+        return cached.iter().any(|p| read_int(p) == Some(1));
+    }
+    find_ac_online_paths(paths)
+        .iter()
+        .any(|p| read_int(p) == Some(1))
+}
+
+fn find_ac_online_paths(paths: &SysfsPaths) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(paths.power_supply()) else {
+        return Vec::new();
+    };
     let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
     dirs.sort();
-    for entry in dirs {
-        if read_text(&entry.join("type")).as_deref() == Some("Mains") {
-            return Some(entry.join("online"));
-        }
-    }
-    None
+    dirs.into_iter()
+        .filter(|entry| {
+            read_text(&entry.join("type")).is_some_and(|t| is_external_power_type(&t))
+        })
+        .map(|entry| entry.join("online"))
+        .collect()
 }
 
 pub fn read_battery(paths: &SysfsPaths) -> BatteryInfo {
@@ -236,7 +254,9 @@ pub fn read_battery(paths: &SysfsPaths) -> BatteryInfo {
         for entry in dirs {
             match read_text(&entry.join("type")).as_deref() {
                 Some("Battery") if bat_dir.is_none() => bat_dir = Some(entry),
-                Some("Mains") if read_int(&entry.join("online")) == Some(1) => ac_online = true,
+                Some(t) if is_external_power_type(t) && read_int(&entry.join("online")) == Some(1) => {
+                    ac_online = true;
+                }
                 _ => {}
             }
         }
@@ -487,8 +507,17 @@ pub fn read_wmi_limits(paths: &SysfsPaths) -> Vec<WmiLimit> {
 pub struct FanCurvePoint {
     pub index: u8,
     pub temp_c: i64,
+    #[serde(default)]
+    pub gpu_temp_c: Option<i64>,
     pub fan1_rpm: i64,
     pub fan2_rpm: i64,
+}
+
+pub fn read_fan_max_rpm(paths: &SysfsPaths) -> i64 {
+    find_hwmon("legion_hwmon", paths)
+        .and_then(|hw| read_int(&hw.join("fan1_max")))
+        .filter(|&v| v > 0)
+        .unwrap_or(10_000)
 }
 
 pub fn read_fan_curve(paths: &SysfsPaths) -> Vec<FanCurvePoint> {
@@ -505,9 +534,11 @@ pub fn read_fan_curve(paths: &SysfsPaths) -> Vec<FanCurvePoint> {
         ) else {
             continue;
         };
+        let gpu_t = read_int(&legion_hw.join(format!("pwm2_auto_point{i}_temp")));
         pts.push(FanCurvePoint {
             index: i,
             temp_c: t,
+            gpu_temp_c: gpu_t,
             fan1_rpm: f1,
             fan2_rpm: f2,
         });
@@ -658,13 +689,302 @@ pub fn is_process_running(paths: &SysfsPaths, query: &str) -> bool {
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        if let Some(comm) = read_text(&entry.path().join("comm"))
+        let pid_dir = entry.path();
+        if let Some(comm) = read_text(&pid_dir.join("comm"))
             && comm.to_ascii_lowercase().contains(&needle)
+        {
+            return true;
+        }
+        // Fallback to /proc/<pid>/cmdline so >15-char binary names and Proton/Wine .exe games match.
+        if let Ok(raw) = fs::read(pid_dir.join("cmdline"))
+            && !raw.is_empty()
+        {
+            let slice = &raw[..raw.len().min(4096)];
+            for arg in slice.split(|&b| b == 0).take(3) {
+                if arg.is_empty() {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(arg).to_ascii_lowercase();
+                if text.contains(&needle) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Parses the 8-byte Lenovo `FBSWIF` UEFI variable (4-byte EFI attrs + 4-byte FlipToBootStruct).
+pub fn parse_flip_to_start_bytes(bytes: &[u8]) -> Option<bool> {
+    (bytes.len() >= 8).then(|| bytes[4] != 0)
+}
+
+/// Builds the 8-byte `FBSWIF` payload (EFI attrs `0x07` = NV|BS|RT + FlipToBootEn byte).
+pub const fn build_flip_to_start_bytes(enabled: bool) -> [u8; 8] {
+    [0x07, 0x00, 0x00, 0x00, if enabled { 1 } else { 0 }, 0x00, 0x00, 0x00]
+}
+
+pub fn read_flip_to_start(paths: &SysfsPaths) -> Option<bool> {
+    let bytes = fs::read(paths.flip_to_start()).ok()?;
+    parse_flip_to_start_bytes(&bytes)
+}
+
+pub fn read_key_locks(paths: &SysfsPaths) -> (Option<bool>, Option<bool>) {
+    let Ok(entries) = fs::read_dir(paths.leds()) else {
+        return (None, None);
+    };
+    let mut caps: Option<bool> = None;
+    let mut num: Option<bool> = None;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if name.ends_with("::capslock") {
+            let on = read_int(&entry.path().join("brightness")).is_some_and(|v| v > 0);
+            caps = Some(caps.unwrap_or(false) || on);
+        } else if name.ends_with("::numlock") {
+            let on = read_int(&entry.path().join("brightness")).is_some_and(|v| v > 0);
+            num = Some(num.unwrap_or(false) || on);
+        }
+    }
+    (caps, num)
+}
+
+pub fn read_airplane_mode(paths: &SysfsPaths) -> Option<bool> {
+    let Ok(entries) = fs::read_dir(paths.rfkill()) else {
+        return None;
+    };
+    let mut saw_wlan = false;
+    let mut all_blocked = true;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if read_text(&dir.join("type")).as_deref() == Some("wlan") {
+            saw_wlan = true;
+            if read_int(&dir.join("soft")) != Some(1) {
+                all_blocked = false;
+            }
+        }
+    }
+    saw_wlan.then_some(all_blocked)
+}
+
+pub fn read_external_display_connected(paths: &SysfsPaths) -> bool {
+    let Ok(entries) = fs::read_dir(paths.drm()) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if !name.starts_with("card") || !name.contains('-') || name.contains("-eDP-") {
+            continue;
+        }
+        if read_text(&entry.path().join("status")).as_deref() == Some("connected") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn read_lid_closed(paths: &SysfsPaths) -> bool {
+    let lid_root = paths.proc().join("acpi/button/lid");
+    let Ok(entries) = fs::read_dir(lid_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if let Some(state) = read_text(&entry.path().join("state"))
+            && state.to_ascii_lowercase().contains("closed")
         {
             return true;
         }
     }
     false
+}
+
+pub const GPU_OC_CORE_MIN: i32 = -250;
+pub const GPU_OC_CORE_MAX: i32 = 250;
+pub const GPU_OC_MEM_MIN: i32 = -500;
+pub const GPU_OC_MEM_MAX: i32 = 1000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuOcInfo {
+    pub supported: bool,
+    pub enabled: bool,
+    pub ac_fit: bool,
+    pub core_offset_mhz: i32,
+    pub mem_offset_mhz: i32,
+}
+
+struct NvmlLib {
+    handle: *mut libc::c_void,
+    init: unsafe extern "C" fn() -> libc::c_int,
+    shutdown: unsafe extern "C" fn() -> libc::c_int,
+    get_handle: unsafe extern "C" fn(libc::c_uint, *mut *mut libc::c_void) -> libc::c_int,
+    get_gpc_offset: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_int) -> libc::c_int,
+    get_mem_offset: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_int) -> libc::c_int,
+    set_gpc_offset: unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
+    set_mem_offset: unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
+}
+
+impl NvmlLib {
+    fn load() -> Option<Self> {
+        let candidates = [c"/lib64/libnvidia-ml.so.1", c"libnvidia-ml.so.1"];
+        let mut handle = std::ptr::null_mut();
+        for lib in candidates {
+            // SAFETY: loading system libnvidia-ml.so.1 via POSIX dlopen with valid NUL-terminated path.
+            handle = unsafe { libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY) };
+            if !handle.is_null() {
+                break;
+            }
+        }
+        if handle.is_null() {
+            return None;
+        }
+
+        // SAFETY: looking up documented NVML C ABI functions in libnvidia-ml.so.1 and checking non-null.
+        unsafe {
+            let sym = |name: &std::ffi::CStr| -> Option<*mut libc::c_void> {
+                let ptr = libc::dlsym(handle, name.as_ptr());
+                (!ptr.is_null()).then_some(ptr)
+            };
+            let Some(p_init) = sym(c"nvmlInit_v2") else {
+                libc::dlclose(handle);
+                return None;
+            };
+            let Some(p_shutdown) = sym(c"nvmlShutdown") else {
+                libc::dlclose(handle);
+                return None;
+            };
+            let Some(p_handle) = sym(c"nvmlDeviceGetHandleByIndex_v2") else {
+                libc::dlclose(handle);
+                return None;
+            };
+            let Some(p_get_gpc) = sym(c"nvmlDeviceGetGpcClkVfOffset") else {
+                libc::dlclose(handle);
+                return None;
+            };
+            let Some(p_get_mem) = sym(c"nvmlDeviceGetMemClkVfOffset") else {
+                libc::dlclose(handle);
+                return None;
+            };
+            let Some(p_set_gpc) = sym(c"nvmlDeviceSetGpcClkVfOffset") else {
+                libc::dlclose(handle);
+                return None;
+            };
+            let Some(p_set_mem) = sym(c"nvmlDeviceSetMemClkVfOffset") else {
+                libc::dlclose(handle);
+                return None;
+            };
+
+            Some(Self {
+                handle,
+                init: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> libc::c_int>(p_init),
+                shutdown: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> libc::c_int>(p_shutdown),
+                get_handle: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(libc::c_uint, *mut *mut libc::c_void) -> libc::c_int,
+                >(p_handle),
+                get_gpc_offset: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_int) -> libc::c_int,
+                >(p_get_gpc),
+                get_mem_offset: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_int) -> libc::c_int,
+                >(p_get_mem),
+                set_gpc_offset: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
+                >(p_set_gpc),
+                set_mem_offset: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
+                >(p_set_mem),
+            })
+        }
+    }
+}
+
+impl Drop for NvmlLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: closing our own dlopen handle on drop.
+            unsafe {
+                libc::dlclose(self.handle);
+            }
+        }
+    }
+}
+
+pub fn nvml_get_clock_offsets() -> Option<(i32, i32)> {
+    let nvml = NvmlLib::load()?;
+    // SAFETY: calling validated NVML C ABI entry points with valid stack pointers and paired shutdown.
+    unsafe {
+        if (nvml.init)() != 0 {
+            return None;
+        }
+        let mut dev = std::ptr::null_mut();
+        let res = if (nvml.get_handle)(0, &mut dev) == 0 && !dev.is_null() {
+            let mut gpc: libc::c_int = 0;
+            let mut mem: libc::c_int = 0;
+            let rg = (nvml.get_gpc_offset)(dev, &mut gpc);
+            let rm = (nvml.get_mem_offset)(dev, &mut mem);
+            if rg == 0 && rm == 0 {
+                Some((gpc, mem))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = (nvml.shutdown)();
+        res
+    }
+}
+
+pub fn nvml_set_clock_offsets(core_mhz: i32, mem_mhz: i32) -> Result<(), String> {
+    let nvml = NvmlLib::load().ok_or_else(|| "libnvidia-ml.so.1 not available".to_owned())?;
+    // SAFETY: calling validated NVML C ABI entry points with bounded offsets and paired shutdown.
+    unsafe {
+        let rc = (nvml.init)();
+        if rc != 0 {
+            return Err(format!("nvmlInit_v2 failed (rc={rc})"));
+        }
+        let mut dev = std::ptr::null_mut();
+        let res = if (nvml.get_handle)(0, &mut dev) == 0 && !dev.is_null() {
+            let rg = (nvml.set_gpc_offset)(dev, core_mhz);
+            let rm = (nvml.set_mem_offset)(dev, mem_mhz);
+            if rg == 0 && rm == 0 {
+                Ok(())
+            } else {
+                Err(format!("NVML clock offset rejected (core_rc={rg}, mem_rc={rm})"))
+            }
+        } else {
+            Err("NVML GPU handle 0 unavailable".to_owned())
+        };
+        let _ = (nvml.shutdown)();
+        res
+    }
+}
+
+pub fn read_gpu_oc_info(paths: &SysfsPaths) -> GpuOcInfo {
+    let supported = read_int(&paths.legion().join("issupportgpuoc")).is_some_and(|v| v > 0);
+    let enabled = read_int(&paths.legion().join("gpu_oc")) == Some(1);
+    let ac_fit = read_int(&paths.legion().join("isacfitforoc")).is_none_or(|v| v != 0);
+    let dgpu_sleeping = find_nvidia_pci_dir(paths)
+        .and_then(|d| read_text(&d.join("power/runtime_status")))
+        .as_deref()
+        == Some("suspended");
+    let (core_offset_mhz, mem_offset_mhz) = if supported && !dgpu_sleeping && paths.root == Path::new("/") {
+        nvml_get_clock_offsets().unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    GpuOcInfo {
+        supported,
+        enabled,
+        ac_fit,
+        core_offset_mhz,
+        mem_offset_mhz,
+    }
 }
 
 pub fn read_active_wifi_ssid() -> Option<String> {
@@ -1294,12 +1614,14 @@ pub fn set_refresh_rate_and_persist(target_hz: u32, paths: &SysfsPaths) -> (bool
     if ok {
         let mut settings = crate::config::Settings::load(None);
         if settings.persist_refresh_rate {
-            if read_battery(paths).ac_online {
+            if read_ac_online(paths) {
                 settings.ac_refresh_rate_hz = target_hz;
             } else {
                 settings.battery_refresh_rate_hz = target_hz;
             }
-            let _ = settings.save(None);
+            if let Err(e) = settings.save(None) {
+                return (true, format!("{msg} (warning: failed to persist setting: {e})"));
+            }
         }
     }
     (ok, msg)
@@ -1447,6 +1769,16 @@ pub fn set_fan_fullspeed(enabled: bool) -> (bool, String) {
     call_helper(&["set-fan-fullspeed", if enabled { "1" } else { "0" }])
 }
 
+pub fn set_flip_to_start(enabled: bool) -> (bool, String) {
+    call_helper(&["set-flip-to-start", if enabled { "1" } else { "0" }])
+}
+
+pub fn set_gpu_oc(enabled: bool, core_mhz: i32, mem_mhz: i32) -> (bool, String) {
+    let c = core_mhz.clamp(GPU_OC_CORE_MIN, GPU_OC_CORE_MAX).to_string();
+    let m = mem_mhz.clamp(GPU_OC_MEM_MIN, GPU_OC_MEM_MAX).to_string();
+    call_helper(&["set-gpu-oc", if enabled { "1" } else { "0" }, &c, &m])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,6 +1853,45 @@ mod tests {
         write_file(p.proc().join("777/comm"), "steamwebhelper\n");
         assert!(is_process_running(&p, "steam"));
         assert!(!is_process_running(&p, "notrunning"));
+
+        // Long >15-char binary and Proton/Wine .exe detection via /proc/<pid>/cmdline
+        write_file(p.proc().join("888/comm"), "wine64-preloade\n");
+        fs::write(
+            p.proc().join("888/cmdline"),
+            b"/usr/bin/wine64-preloader\0Z:\\Games\\Cyberpunk2077.exe\0--skipStartScreen\0",
+        )
+        .expect("cmdline");
+        assert!(is_process_running(&p, "Cyberpunk2077.exe"));
+
+        // USB-C PD charger detection when ACAD is offline
+        write_file(p.power_supply().join("ACAD/online"), "0\n");
+        write_file(p.power_supply().join("ucsi-source-psy-USBC000:001/type"), "USB\n");
+        write_file(p.power_supply().join("ucsi-source-psy-USBC000:001/online"), "1\n");
+        assert!(read_ac_online(&p));
+        assert!(read_battery(&p).ac_online);
+
+        // Flip to Start UEFI bytes, key locks, airplane mode, external display, lid
+        fs::create_dir_all(p.flip_to_start().parent().expect("parent")).expect("mkdir");
+        fs::write(p.flip_to_start(), build_flip_to_start_bytes(true)).expect("efivar");
+        assert_eq!(read_flip_to_start(&p), Some(true));
+        assert_eq!(parse_flip_to_start_bytes(&build_flip_to_start_bytes(false)), Some(false));
+
+        write_file(p.leds().join("input3::capslock/brightness"), "1\n");
+        write_file(p.leds().join("input3::numlock/brightness"), "0\n");
+        assert_eq!(read_key_locks(&p), (Some(true), Some(false)));
+
+        write_file(p.rfkill().join("rfkill0/type"), "wlan\n");
+        write_file(p.rfkill().join("rfkill0/soft"), "1\n");
+        assert_eq!(read_airplane_mode(&p), Some(true));
+
+        write_file(p.drm().join("card1-eDP-1/status"), "connected\n");
+        write_file(p.drm().join("card1-HDMI-A-1/status"), "disconnected\n");
+        assert!(!read_external_display_connected(&p));
+        write_file(p.drm().join("card1-HDMI-A-1/status"), "connected\n");
+        assert!(read_external_display_connected(&p));
+
+        write_file(p.proc().join("acpi/button/lid/LID0/state"), "state:      closed\n");
+        assert!(read_lid_closed(&p));
     }
 
     #[test]

@@ -36,7 +36,7 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
-use crate::config::{OsdPosition, home_dir};
+use crate::config::{OsdPosition, home_dir, runtime_user_path};
 use crate::hardware::send_desktop_notification;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +51,10 @@ pub enum OsdKind {
     RefreshRate,
     ToggleOn,
     ToggleOff,
+    MicOn,
+    MicOff,
+    AirplaneOn,
+    AirplaneOff,
     Keyboard,
     Rule,
 }
@@ -73,9 +77,14 @@ impl OsdKind {
             Self::PowerPerformance => [0xEF, 0x44, 0x44], // Red (LLT Performance)
             Self::PowerExtreme => [0xF9, 0x73, 0x16],     // Orange-Red (LLT Extreme)
             Self::PowerCustom => [0xA8, 0x55, 0xF7],      // Purple (LLT Custom)
-            Self::AcConnected => [0x22, 0xC5, 0x5E],      // Green
-            Self::AcDisconnected => [0xF5, 0x9E, 0x0B],   // Amber
-            Self::RefreshRate | Self::ToggleOn | Self::Keyboard | Self::Rule => [0x4C, 0xC2, 0xFF],
+            Self::AcConnected | Self::MicOn => [0x22, 0xC5, 0x5E], // Green
+            Self::AcDisconnected | Self::AirplaneOn => [0xF5, 0x9E, 0x0B], // Amber
+            Self::MicOff => [0xEF, 0x44, 0x44],           // Red
+            Self::RefreshRate
+            | Self::ToggleOn
+            | Self::AirplaneOff
+            | Self::Keyboard
+            | Self::Rule => [0x4C, 0xC2, 0xFF],
             Self::ToggleOff => [0x9C, 0xA3, 0xAF],        // Muted gray
         }
     }
@@ -101,25 +110,11 @@ impl OsdNotification {
 }
 
 pub fn osd_socket_path() -> PathBuf {
-    // SAFETY: getuid() is always safe to call.
-    let uid = unsafe { libc::getuid() };
-    let base = env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join(format!("llt-loq-osd-{uid}.sock"))
+    runtime_user_path("llt-loq-osd", "sock")
 }
 
 fn osd_lock_path() -> PathBuf {
-    // SAFETY: getuid() is always safe to call.
-    let uid = unsafe { libc::getuid() };
-    let base = env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join(format!("llt-loq-osd-{uid}.lock"))
+    runtime_user_path("llt-loq-osd", "lock")
 }
 
 fn try_acquire_osd_lock(lock_path: &Path) -> Option<File> {
@@ -305,15 +300,16 @@ fn draw_aa_rect_stroke(buf: &mut [u8], w: u32, h: u32, x: f32, y: f32, rw: f32, 
     }
 }
 
-fn draw_osd_icon(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, kind: OsdKind) {
+#[allow(clippy::too_many_arguments)]
+fn draw_osd_icon(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, kind: OsdKind, sf: f32) {
     let col = kind.accent_rgb();
-    let s = 30.0_f32;
+    let s = 30.0_f32 * sf;
     let ox = cx - s * 0.5;
     let oy = cy - s * 0.5;
     let pt = |u: f32, v: f32| (ox + s * u, oy + s * v);
 
     // Subtle tinted circular halo behind the icon like Windows Fluent accent badge
-    draw_aa_circle(buf, w, h, cx, cy, 19.0, None, [
+    draw_aa_circle(buf, w, h, cx, cy, 19.0 * sf, None, [
         (u16::from(col[0]) / 4) as u8,
         (u16::from(col[1]) / 4) as u8,
         (u16::from(col[2]) / 4) as u8,
@@ -324,72 +320,101 @@ fn draw_osd_icon(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, kind: OsdKind
         | OsdKind::PowerBalance
         | OsdKind::PowerPerformance
         | OsdKind::PowerExtreme => {
-            draw_aa_circle(buf, w, h, cx, cy + 1.0, s * 0.36, Some(2.2), col);
+            draw_aa_circle(buf, w, h, cx, cy + sf, s * 0.36, Some(2.2 * sf), col);
             let (nx, ny) = match kind {
                 OsdKind::PowerQuiet => pt(0.28, 0.38),
                 OsdKind::PowerBalance => pt(0.50, 0.24),
                 OsdKind::PowerPerformance => pt(0.73, 0.34),
                 _ => pt(0.78, 0.50),
             };
-            draw_aa_segment(buf, w, h, cx, cy + 1.0, nx, ny, 2.4, col);
-            draw_aa_circle(buf, w, h, cx, cy + 1.0, 2.4, None, col);
+            draw_aa_segment(buf, w, h, cx, cy + sf, nx, ny, 2.4 * sf, col);
+            draw_aa_circle(buf, w, h, cx, cy + sf, 2.4 * sf, None, col);
         }
         OsdKind::PowerCustom => {
             for (v, k) in [(0.26, 0.36), (0.50, 0.68), (0.74, 0.44)] {
                 let (x0, y0) = pt(0.16, v);
                 let (x1, y1) = pt(0.84, v);
                 let (kx, ky) = pt(k, v);
-                draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.0, col);
-                draw_aa_circle(buf, w, h, kx, ky, 3.2, None, col);
+                draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.0 * sf, col);
+                draw_aa_circle(buf, w, h, kx, ky, 3.2 * sf, None, col);
             }
         }
         OsdKind::AcConnected | OsdKind::AcDisconnected => {
-            draw_aa_rect_stroke(buf, w, h, ox + s * 0.12, oy + s * 0.28, s * 0.66, s * 0.44, 3.0, 2.1, col);
+            draw_aa_rect_stroke(buf, w, h, ox + s * 0.12, oy + s * 0.28, s * 0.66, s * 0.44, 3.0 * sf, 2.1 * sf, col);
             let (tx, ty0) = pt(0.86, 0.38);
             let (_, ty1) = pt(0.86, 0.62);
-            draw_aa_segment(buf, w, h, tx, ty0, tx, ty1, 2.4, col);
+            draw_aa_segment(buf, w, h, tx, ty0, tx, ty1, 2.4 * sf, col);
             if kind == OsdKind::AcConnected {
                 let (x0, y0) = pt(0.48, 0.34);
                 let (x1, y1) = pt(0.36, 0.52);
                 let (x2, y2) = pt(0.54, 0.52);
                 let (x3, y3) = pt(0.42, 0.68);
-                draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.0, col);
-                draw_aa_segment(buf, w, h, x1, y1, x2, y2, 2.0, col);
-                draw_aa_segment(buf, w, h, x2, y2, x3, y3, 2.0, col);
+                draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.0 * sf, col);
+                draw_aa_segment(buf, w, h, x1, y1, x2, y2, 2.0 * sf, col);
+                draw_aa_segment(buf, w, h, x2, y2, x3, y3, 2.0 * sf, col);
             }
         }
         OsdKind::RefreshRate => {
-            draw_aa_rect_stroke(buf, w, h, ox + s * 0.12, oy + s * 0.18, s * 0.76, s * 0.50, 3.0, 2.1, col);
+            draw_aa_rect_stroke(buf, w, h, ox + s * 0.12, oy + s * 0.18, s * 0.76, s * 0.50, 3.0 * sf, 2.1 * sf, col);
             let (sx0, sy) = pt(0.34, 0.82);
             let (sx1, _) = pt(0.66, 0.82);
             let (mx, my0) = pt(0.50, 0.68);
-            draw_aa_segment(buf, w, h, sx0, sy, sx1, sy, 2.1, col);
-            draw_aa_segment(buf, w, h, mx, my0, mx, sy, 2.1, col);
+            draw_aa_segment(buf, w, h, sx0, sy, sx1, sy, 2.1 * sf, col);
+            draw_aa_segment(buf, w, h, mx, my0, mx, sy, 2.1 * sf, col);
         }
         OsdKind::Keyboard => {
-            draw_aa_rect_stroke(buf, w, h, ox + s * 0.10, oy + s * 0.26, s * 0.80, s * 0.48, 3.0, 2.1, col);
+            draw_aa_rect_stroke(buf, w, h, ox + s * 0.10, oy + s * 0.26, s * 0.80, s * 0.48, 3.0 * sf, 2.1 * sf, col);
             for u in [0.28, 0.43, 0.58, 0.73] {
                 let (kx, ky) = pt(u, 0.43);
-                draw_aa_circle(buf, w, h, kx, ky, 1.8, None, col);
+                draw_aa_circle(buf, w, h, kx, ky, 1.8 * sf, None, col);
             }
             let (lx, ly) = pt(0.30, 0.61);
             let (rx, _) = pt(0.70, 0.61);
-            draw_aa_segment(buf, w, h, lx, ly, rx, ly, 2.0, col);
+            draw_aa_segment(buf, w, h, lx, ly, rx, ly, 2.0 * sf, col);
+        }
+        OsdKind::MicOn | OsdKind::MicOff => {
+            draw_aa_rect_stroke(buf, w, h, ox + s * 0.36, oy + s * 0.16, s * 0.28, s * 0.42, 4.0 * sf, 2.0 * sf, col);
+            let (lx, my) = pt(0.28, 0.62);
+            let (rx, _) = pt(0.72, 0.62);
+            let (mx, by) = pt(0.50, 0.84);
+            draw_aa_segment(buf, w, h, lx, my, rx, my, 2.0 * sf, col);
+            draw_aa_segment(buf, w, h, mx, my, mx, by, 2.0 * sf, col);
+            if kind == OsdKind::MicOff {
+                let (sx0, sy0) = pt(0.22, 0.22);
+                let (sx1, sy1) = pt(0.78, 0.78);
+                draw_aa_segment(buf, w, h, sx0, sy0, sx1, sy1, 2.3 * sf, col);
+            }
+        }
+        OsdKind::AirplaneOn | OsdKind::AirplaneOff => {
+            let (nose_x, nose_y) = pt(0.50, 0.16);
+            let (tail_x, tail_y) = pt(0.50, 0.84);
+            let (wl_x, wl_y) = pt(0.16, 0.54);
+            let (wr_x, wr_y) = pt(0.84, 0.54);
+            let (tl_x, tl_y) = pt(0.36, 0.78);
+            let (tr_x, tr_y) = pt(0.64, 0.78);
+            draw_aa_segment(buf, w, h, nose_x, nose_y, tail_x, tail_y, 2.4 * sf, col);
+            draw_aa_segment(buf, w, h, wl_x, wl_y, wr_x, wr_y, 2.2 * sf, col);
+            draw_aa_segment(buf, w, h, tl_x, tl_y, tr_x, tr_y, 2.0 * sf, col);
+            if kind == OsdKind::AirplaneOff {
+                let (sx0, sy0) = pt(0.22, 0.22);
+                let (sx1, sy1) = pt(0.78, 0.78);
+                draw_aa_segment(buf, w, h, sx0, sy0, sx1, sy1, 2.2 * sf, col);
+            }
         }
         OsdKind::ToggleOn => {
-            draw_aa_circle(buf, w, h, cx, cy, s * 0.36, Some(2.1), col);
+            draw_aa_circle(buf, w, h, cx, cy, s * 0.36, Some(2.1 * sf), col);
             let (x0, y0) = pt(0.32, 0.52);
             let (x1, y1) = pt(0.45, 0.65);
             let (x2, y2) = pt(0.70, 0.37);
-            draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.3, col);
-            draw_aa_segment(buf, w, h, x1, y1, x2, y2, 2.3, col);
+            draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.3 * sf, col);
+            draw_aa_segment(buf, w, h, x1, y1, x2, y2, 2.3 * sf, col);
         }
         OsdKind::ToggleOff => {
-            draw_aa_circle(buf, w, h, cx, cy, s * 0.36, Some(2.1), col);
+            draw_aa_circle(buf, w, h, cx, cy, s * 0.36, Some(2.1 * sf), col);
             let (x0, y0) = pt(0.34, 0.34);
             let (x1, y1) = pt(0.66, 0.66);
-            draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.2, col);
-            draw_aa_segment(buf, w, h, x1, y0, x0, y1, 2.2, col);
+            draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.2 * sf, col);
+            draw_aa_segment(buf, w, h, x1, y0, x0, y1, 2.2 * sf, col);
         }
         OsdKind::Rule => {
             let (x0, y0) = pt(0.56, 0.14);
@@ -398,12 +423,12 @@ fn draw_osd_icon(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, kind: OsdKind
             let (x3, y3) = pt(0.44, 0.86);
             let (x4, y4) = pt(0.72, 0.46);
             let (x5, y5) = pt(0.48, 0.46);
-            draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.2, col);
-            draw_aa_segment(buf, w, h, x1, y1, x2, y2, 2.2, col);
-            draw_aa_segment(buf, w, h, x2, y2, x3, y3, 2.2, col);
-            draw_aa_segment(buf, w, h, x3, y3, x4, y4, 2.2, col);
-            draw_aa_segment(buf, w, h, x4, y4, x5, y5, 2.2, col);
-            draw_aa_segment(buf, w, h, x5, y5, x0, y0, 2.2, col);
+            draw_aa_segment(buf, w, h, x0, y0, x1, y1, 2.2 * sf, col);
+            draw_aa_segment(buf, w, h, x1, y1, x2, y2, 2.2 * sf, col);
+            draw_aa_segment(buf, w, h, x2, y2, x3, y3, 2.2 * sf, col);
+            draw_aa_segment(buf, w, h, x3, y3, x4, y4, 2.2 * sf, col);
+            draw_aa_segment(buf, w, h, x4, y4, x5, y5, 2.2 * sf, col);
+            draw_aa_segment(buf, w, h, x5, y5, x0, y0, 2.2 * sf, col);
         }
     }
 }
@@ -447,45 +472,52 @@ fn draw_text(buf: &mut [u8], w: u32, h: u32, font: &FontRef<'_>, text: &str, x0:
     }
 }
 
-/// Computes surface dimensions and renders an ARGB8888 Fluent dark OSD card into `pixels`.
-pub fn render_osd_card(notif: &OsdNotification, font_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
-    let scale = PxScale::from(21.0);
+/// Computes logical surface dimensions `(w, h)` and renders an ARGB8888 Fluent dark OSD card
+/// at integer HiDPI buffer scale `scale` (buffer dimensions `w * scale` by `h * scale`).
+pub fn render_osd_card_scaled(notif: &OsdNotification, font_bytes: &[u8], scale: u32) -> (u32, u32, Vec<u8>) {
+    let s_int = scale.clamp(1, 4);
+    let sf = s_int as f32;
+    let logical_scale = PxScale::from(21.0);
     let font_opt = FontRef::try_from_slice(font_bytes).ok();
     let text_w = font_opt
         .as_ref()
-        .map_or((notif.text.len() as f32) * 10.5, |f| measure_text_width(f, &notif.text, scale));
+        .map_or((notif.text.len() as f32) * 10.5, |f| measure_text_width(f, &notif.text, logical_scale));
 
-    let pad = 10u32; // transparent shadow margin
-    let card_w = (22.0 + 38.0 + 16.0 + text_w + 28.0).ceil().clamp(210.0, 520.0) as u32;
-    let card_h = 66u32;
-    let w = card_w + pad * 2;
-    let h = card_h + pad * 2;
+    let pad_logical = 10u32;
+    let card_w_logical = (22.0 + 38.0 + 16.0 + text_w + 28.0).ceil().clamp(210.0, 520.0) as u32;
+    let card_h_logical = 66u32;
+    let logical_w = card_w_logical + pad_logical * 2;
+    let logical_h = card_h_logical + pad_logical * 2;
+
+    let w = logical_w * s_int;
+    let h = logical_h * s_int;
+    let pad = (pad_logical * s_int) as f32;
     let mut buf = vec![0u8; (w * h * 4) as usize];
 
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
-    let hw = card_w as f32 * 0.5;
-    let hh = card_h as f32 * 0.5;
-    let radius = 12.0_f32;
+    let hw = (card_w_logical as f32 * sf) * 0.5;
+    let hh = (card_h_logical as f32 * sf) * 0.5;
+    let radius = 12.0_f32 * sf;
     let accent = notif.kind.accent_rgb();
 
-    // 1. Soft drop shadow + dark Fluent card body + crisp 1px border + top subtle accent highlight
+    // 1. Soft drop shadow + dark Fluent card body + crisp 1px border
     for y in 0..h {
         for x in 0..w {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
-            let sdf_shadow = rounded_rect_sdf(px, py - 2.0, cx, cy, hw, hh, radius);
-            if sdf_shadow > 0.0 && sdf_shadow < pad as f32 {
-                let t = 1.0 - (sdf_shadow / pad as f32);
+            let sdf_shadow = rounded_rect_sdf(px, py - 2.0 * sf, cx, cy, hw, hh, radius);
+            if sdf_shadow > 0.0 && sdf_shadow < pad {
+                let t = 1.0 - (sdf_shadow / pad);
                 blend_pixel(&mut buf, w, h, x as i32, y as i32, [0, 0, 0], t * t * 0.38);
             }
             let sdf = rounded_rect_sdf(px, py, cx, cy, hw, hh, radius);
-            if sdf <= 1.0 {
+            if sdf <= sf {
                 let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
                 if fill_cov > 0.0 {
                     blend_pixel(&mut buf, w, h, x as i32, y as i32, [0x20, 0x20, 0x20], fill_cov * 0.94);
                 }
-                let border_cov = (1.0 - (sdf + 0.5).abs()).clamp(0.0, 1.0);
+                let border_cov = (sf - (sdf + 0.5 * sf).abs()).clamp(0.0, 1.0);
                 if border_cov > 0.0 {
                     blend_pixel(&mut buf, w, h, x as i32, y as i32, [0x45, 0x45, 0x45], border_cov * 0.9);
                 }
@@ -494,24 +526,30 @@ pub fn render_osd_card(notif: &OsdNotification, font_bytes: &[u8]) -> (u32, u32,
     }
 
     // 2. Left accent bar (subtle 3px pill matching Windows LLT Fluent rail)
-    let bar_x = pad as f32 + 6.0;
-    let bar_y0 = cy - 14.0;
-    let bar_y1 = cy + 14.0;
-    draw_aa_segment(&mut buf, w, h, bar_x, bar_y0, bar_x, bar_y1, 3.0, accent);
+    let bar_x = pad + 6.0 * sf;
+    let bar_y0 = cy - 14.0 * sf;
+    let bar_y1 = cy + 14.0 * sf;
+    draw_aa_segment(&mut buf, w, h, bar_x, bar_y0, bar_x, bar_y1, 3.0 * sf, accent);
 
     // 3. Vector icon
-    let icon_cx = pad as f32 + 38.0;
-    draw_osd_icon(&mut buf, w, h, icon_cx, cy, notif.kind);
+    let icon_cx = pad + 38.0 * sf;
+    draw_osd_icon(&mut buf, w, h, icon_cx, cy, notif.kind, sf);
 
     // 4. Label text
     if let Some(font) = font_opt {
-        let sf = font.as_scaled(scale);
-        let text_x = pad as f32 + 72.0;
-        let baseline_y = cy + (sf.ascent() + sf.descent()) * 0.5 - 1.0;
-        draw_text(&mut buf, w, h, &font, &notif.text, text_x, baseline_y, scale, [0xF3, 0xF3, 0xF3]);
+        let px_scale = PxScale::from(21.0 * sf);
+        let scaled_font = font.as_scaled(px_scale);
+        let text_x = pad + 72.0 * sf;
+        let baseline_y = cy + (scaled_font.ascent() + scaled_font.descent()) * 0.5 - sf;
+        draw_text(&mut buf, w, h, &font, &notif.text, text_x, baseline_y, px_scale, [0xF3, 0xF3, 0xF3]);
     }
 
-    (w, h, buf)
+    (logical_w, logical_h, buf)
+}
+
+/// Computes surface dimensions and renders a 1x ARGB8888 Fluent dark OSD card into `pixels`.
+pub fn render_osd_card(notif: &OsdNotification, font_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    render_osd_card_scaled(notif, font_bytes, 1)
 }
 
 fn anchor_and_margins(pos: OsdPosition) -> (Anchor, (i32, i32, i32, i32)) {
@@ -535,7 +573,10 @@ struct OsdWaylandApp {
     closed: bool,
     width: u32,
     height: u32,
+    scale: i32,
     pixels: Vec<u8>,
+    current_notif: OsdNotification,
+    font_bytes: Vec<u8>,
 }
 
 impl OsdWaylandApp {
@@ -543,10 +584,13 @@ impl OsdWaylandApp {
         if !self.configured || self.closed {
             return;
         }
-        let stride = (self.width * 4) as i32;
+        let s = self.scale.clamp(1, 4) as u32;
+        let bw = self.width * s;
+        let bh = self.height * s;
+        let stride = (bw * 4) as i32;
         let Ok((buffer, canvas)) = self.pool.create_buffer(
-            self.width as i32,
-            self.height as i32,
+            bw as i32,
+            bh as i32,
             stride,
             wl_shm::Format::Argb8888,
         ) else {
@@ -555,13 +599,16 @@ impl OsdWaylandApp {
         let n = canvas.len().min(self.pixels.len());
         canvas[..n].copy_from_slice(&self.pixels[..n]);
         let surf = self.layer.wl_surface();
-        surf.damage_buffer(0, 0, self.width as i32, self.height as i32);
+        surf.set_buffer_scale(s as i32);
+        surf.damage_buffer(0, 0, bw as i32, bh as i32);
         let _ = buffer.attach_to(surf);
         surf.commit();
     }
 
-    fn apply_notification(&mut self, notif: &OsdNotification, font_bytes: &[u8]) {
-        let (w, h, pixels) = render_osd_card(notif, font_bytes);
+    fn apply_notification(&mut self, notif: &OsdNotification) {
+        self.current_notif = notif.clone();
+        let s = self.scale.clamp(1, 4) as u32;
+        let (w, h, pixels) = render_osd_card_scaled(notif, &self.font_bytes, s);
         let (anchor, (top, right, bottom, left)) = anchor_and_margins(notif.position);
         self.layer.set_anchor(anchor);
         self.layer.set_margin(top, right, bottom, left);
@@ -575,13 +622,28 @@ impl OsdWaylandApp {
             self.layer.commit();
         }
     }
+
+    fn set_scale(&mut self, new_scale: i32) {
+        let clamped = new_scale.clamp(1, 4);
+        if clamped != self.scale {
+            self.scale = clamped;
+            let notif = self.current_notif.clone();
+            self.apply_notification(&notif);
+        }
+    }
 }
 
 impl CompositorHandler for OsdWaylandApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        self.set_scale(new_factor);
+    }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        if let Some(info) = self.output_state.info(output) {
+            self.set_scale(info.scale_factor);
+        }
+    }
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
@@ -589,8 +651,20 @@ impl OutputHandler for OsdWaylandApp {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if let Some(info) = self.output_state.info(&output)
+            && info.scale_factor > self.scale
+        {
+            self.set_scale(info.scale_factor);
+        }
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if let Some(info) = self.output_state.info(&output)
+            && info.scale_factor > self.scale
+        {
+            self.set_scale(info.scale_factor);
+        }
+    }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
@@ -681,7 +755,7 @@ fn run_osd_wayland(initial: &OsdNotification, update_rx: Option<&Receiver<OsdNot
     let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| e.to_string())?;
     let shm = Shm::bind(&globals, &qh).map_err(|e| e.to_string())?;
 
-    let (w, h, pixels) = render_osd_card(initial, &font_bytes);
+    let (w, h, pixels) = render_osd_card_scaled(initial, &font_bytes, 1);
 
     let surface = compositor.create_surface(&qh);
     // Empty input region makes the overlay 100% click-through so it never blocks games or desktop clicks.
@@ -698,7 +772,8 @@ fn run_osd_wayland(initial: &OsdNotification, update_rx: Option<&Receiver<OsdNot
     layer.set_size(w, h);
     layer.commit();
 
-    let pool = SlotPool::new((580 * 96 * 4) as usize, &shm).map_err(|e| e.to_string())?;
+    // Double-buffered initial capacity (2 full 540x86 ARGB8888 frames; SlotPool auto-grows at HiDPI).
+    let pool = SlotPool::new((540 * 86 * 4 * 2) as usize, &shm).map_err(|e| e.to_string())?;
     let mut app = OsdWaylandApp {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -709,7 +784,10 @@ fn run_osd_wayland(initial: &OsdNotification, update_rx: Option<&Receiver<OsdNot
         closed: false,
         width: w,
         height: h,
+        scale: 1,
         pixels,
+        current_notif: initial.clone(),
+        font_bytes,
     };
 
     let mut deadline = Instant::now() + Duration::from_millis(u64::from(initial.duration_ms));
@@ -722,7 +800,7 @@ fn run_osd_wayland(initial: &OsdNotification, update_rx: Option<&Receiver<OsdNot
             }
             if let Some(next) = latest {
                 deadline = Instant::now() + Duration::from_millis(u64::from(next.duration_ms));
-                app.apply_notification(&next, &font_bytes);
+                app.apply_notification(&next);
                 let _ = conn.flush();
             }
         }

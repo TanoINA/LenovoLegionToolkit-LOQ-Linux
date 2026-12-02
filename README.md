@@ -10,12 +10,12 @@ Hardware access uses `legion_laptop` from [LenovoLegionLinux](https://github.com
 - Power mode switching (Quiet, Balance, Performance, Extreme, Custom) via `/sys/firmware/acpi/platform_profile`, with optional Quiet to `power-saver` synchronization on `tuned-ppd`.
 - GPU working mode selection (Hybrid, Hybrid-iGPU Only, Hybrid-Auto, dGPU Only) through `gsync` and `igpumode`, along with a Deactivate menu to inspect active dGPU processes, terminate user processes without affecting `kwin_wayland` or `Xwayland`, or switch to Hybrid-iGPU Only for the next boot.
 - Battery charging profiles (Conservation at 80%, Normal, and Rapid Charge with mutual exclusion), cycle count, capacity health, live wattage, session min/max rate, and on-battery duration.
-- Hardware toggles for Fn Lock, Touchpad, Win Key, and Camera Power, plus PipeWire speaker volume/mute and microphone mute controls.
-- Display controls for refresh rate (144Hz/60Hz), resolution, KDE Wayland scaling, panel brightness, and DPMS screen off via `kscreen-doctor`, backed by `llt-loq-daemon` so refresh rate preferences persist across login, AC transitions, and sleep/resume cycles.
-- Custom mode with `lenovo-wmi-other` power and thermal limits clamped to BIOS bounds (including CPU Tau, GPU Dynamic Boost PPAB, GPU-to-CPU Boost, and GPU AC Offset), a 10-point `legion_hwmon` fan curve editor, firmware fan curve reset, Custom-mode-guarded Max Fan (`EC 0x5508`), and named presets.
-- 24-zone Spectrum RGB keyboard control (`048D:C693`) with a live zone visualizer, brightness (0 to 9), profiles (1 to 6), factory reset (`0xC9`), wave direction and spiral spin options, up to 4 colors per effect, multi-layer zone stacking, and JSON profile save/load.
-- Edge-triggered automation rules (AC/Battery, running process, Wi-Fi SSID, and time window), Wayland Layer-Shell floating OSD notifications (for Fn+Q power modes, AC changes, refresh rate, and hardware toggles), Quick Actions (Battery Saver, Balanced Daily, Gaming Mode), XDG autostart options, Wayland-native KDE tray integration (`ksni`), and single-instance Unix socket activation.
-- Terminal CLI (`llt-loq-cli`) covering status, power modes, battery modes, refresh rate, panel brightness, speaker volume/mute, GPU working mode, Max Fan, screen off, dGPU process cleanup, and keyboard RGB.
+- Hardware toggles for Fn Lock, Touchpad, Win Key, Camera Power, and Flip to Start (`FBSWIF` UEFI variable), plus PipeWire speaker volume/mute and microphone mute controls.
+- Display controls for refresh rate (144Hz/60Hz), resolution, KDE Wayland scaling, panel brightness, and DPMS screen off via `kscreen-doctor`, backed by `llt-loq-daemon` so refresh rate preferences persist across login, AC/USB-C PD transitions, and sleep/resume cycles.
+- Custom mode with `lenovo-wmi-other` power and thermal limits clamped to BIOS bounds (including CPU Tau, GPU Dynamic Boost PPAB, GPU-to-CPU Boost, and GPU AC Offset), a 10-point `legion_hwmon` fan curve editor (separate CPU/GPU temperature thresholds with RPM readout), firmware fan curve reset per power mode, Custom-mode-guarded Max Fan (`EC 0x5508`), Discrete GPU Overclock (`gpu_oc` + NVML Core/VRAM offsets), and named presets.
+- 24-zone Spectrum RGB keyboard control (`048D:C693`) with a live zone visualizer, brightness (0 to 9), profiles (1 to 6), factory reset (`0xC9`), wave direction and spiral spin options, `Audio Bounce` and `Audio Ripple` firmware effects, up to 4 colors per effect, multi-layer zone stacking, and JSON profile save/load.
+- Edge-triggered automation rules with optional auto-revert on exit (Process/Proton `.exe`, Wi-Fi SSID, AC/USB-C PD, Battery percentage threshold, External Display, Lid Closed, and Time Window), HiDPI-aware Wayland Layer-Shell floating OSD notifications (power modes, AC/USB-C, refresh rate, hardware toggles, Caps/Num Lock, Microphone, Airplane Mode, and keyboard backlight), Quick Actions (Battery Saver, Balanced Daily, Gaming Mode), XDG autostart options, Wayland-native KDE tray integration (`ksni`), and single-instance Unix socket activation.
+- Terminal CLI (`llt-loq-cli`) covering status, power modes, battery modes, refresh rate, panel brightness, speaker volume/mute, GPU working mode, GPU overclock, Flip to Start, Max Fan, screen off, dGPU process cleanup, OSD triggers, and keyboard RGB.
 
 ## Requirements
 
@@ -43,6 +43,8 @@ llt-loq-cli hz 144
 llt-loq-cli brightness 60          # 0..100
 llt-loq-cli speaker 70             # mute | unmute | 0..100
 llt-loq-cli gpu-mode hybrid-auto   # hybrid | hybrid-igpu | hybrid-auto | dgpu
+llt-loq-cli gpu-oc on 100 200      # off | on [core_mhz] [mem_mhz]
+llt-loq-cli flip-to-start on       # on | off
 llt-loq-cli max-fan on             # on | off
 llt-loq-cli screen-off
 llt-loq-cli kill-dgpu-apps

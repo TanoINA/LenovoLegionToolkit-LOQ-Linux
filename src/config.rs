@@ -19,6 +19,9 @@ pub enum RuleTrigger {
     OnAc,
     OnBattery,
     TimeWindow { start_hhmm: u16, end_hhmm: u16 },
+    BatteryBelow(u8),
+    ExternalDisplayConnected,
+    LidClosed,
 }
 
 impl RuleTrigger {
@@ -37,6 +40,9 @@ impl RuleTrigger {
                     end_hhmm % 100
                 )
             }
+            Self::BatteryBelow(pct) => format!("Battery <= {pct}%"),
+            Self::ExternalDisplayConnected => "External Display".to_owned(),
+            Self::LidClosed => "Lid Closed".to_owned(),
         }
     }
 }
@@ -51,6 +57,12 @@ pub struct AutomationRule {
     pub refresh_rate_hz: Option<u32>,
     pub brightness_pct: Option<u8>,
     pub rgb_brightness: Option<u8>,
+    pub rgb_profile: Option<u8>,
+    pub battery_mode: Option<String>,
+    pub max_fan: Option<bool>,
+    pub mic_muted: Option<bool>,
+    pub speaker_muted: Option<bool>,
+    pub revert_on_exit: bool,
 }
 
 impl Default for AutomationRule {
@@ -63,6 +75,12 @@ impl Default for AutomationRule {
             refresh_rate_hz: None,
             brightness_pct: None,
             rgb_brightness: None,
+            rgb_profile: None,
+            battery_mode: None,
+            max_fan: None,
+            mic_muted: None,
+            speaker_muted: None,
+            revert_on_exit: false,
         }
     }
 }
@@ -112,6 +130,8 @@ pub struct Settings {
     pub notify_power_mode: bool,
     pub osd_position: OsdPosition,
     pub osd_duration_ms: u32,
+    pub gpu_oc_core_mhz: i32,
+    pub gpu_oc_mem_mhz: i32,
     pub custom_presets: BTreeMap<String, BTreeMap<String, i64>>,
     pub rules: Vec<AutomationRule>,
 }
@@ -131,10 +151,24 @@ impl Default for Settings {
             notify_power_mode: true,
             osd_position: OsdPosition::BottomCenter,
             osd_duration_ms: 2000,
+            gpu_oc_core_mhz: 0,
+            gpu_oc_mem_mhz: 0,
             custom_presets: BTreeMap::new(),
             rules: Vec::new(),
         }
     }
+}
+
+/// Returns a per-UID path in `$XDG_RUNTIME_DIR` (falling back to `/tmp`) for private sockets/locks.
+pub fn runtime_user_path(prefix: &str, ext: &str) -> PathBuf {
+    // SAFETY: getuid() is always safe to call.
+    let uid = unsafe { libc::getuid() };
+    let base = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join(format!("{prefix}-{uid}.{ext}"))
 }
 
 fn xdg_config_home() -> PathBuf {

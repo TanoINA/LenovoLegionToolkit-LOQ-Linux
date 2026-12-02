@@ -1,16 +1,61 @@
 //! Security-hardened, allowlisted root helper logic for Lenovo LOQ 15IRX10 sysfs writes.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::hardware::{
-    FanCurvePoint, GPU_WORKING_MODES, POWER_MODES, SysfsPaths, WMI_LIMIT_LABELS, find_hwmon,
-    power_mode_wmi_id, read_int, read_text,
+    FanCurvePoint, GPU_OC_CORE_MAX, GPU_OC_CORE_MIN, GPU_OC_MEM_MAX, GPU_OC_MEM_MIN,
+    GPU_WORKING_MODES, POWER_MODES, SysfsPaths, WMI_LIMIT_LABELS, build_flip_to_start_bytes,
+    find_hwmon, find_nvidia_pci_dir, nvml_set_clock_offsets, power_mode_wmi_id, read_int,
+    read_text,
 };
 
 const ALLOWED_TOGGLES: [&str; 4] = ["fn_lock", "camera_power", "touchpad", "winkey"];
 const ALLOWED_BATTERY_MODES: [&str; 3] = ["normal", "conservation", "rapid"];
+
+// Linux x86_64 <linux/fs.h> ioctl constants for clearing/restoring FS_IMMUTABLE_FL on efivarfs.
+const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+const FS_IOC_SETFLAGS: libc::c_ulong = 0x4008_6602;
+const FS_IMMUTABLE_FL: libc::c_ulong = 0x0000_0010;
+
+fn write_efivar_bytes(path: &Path, bytes: &[u8], toggle_immutable: bool) -> Result<(), String> {
+    if !toggle_immutable {
+        return fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let fd = file.as_raw_fd();
+    let mut orig_flags: libc::c_ulong = 0;
+    // SAFETY: valid open efivarfs fd and stack-allocated c_ulong matching FS_IOC_GETFLAGS.
+    let got_flags = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut orig_flags) } == 0;
+    let had_immutable = got_flags && (orig_flags & FS_IMMUTABLE_FL) != 0;
+    if had_immutable {
+        let mut cleared = orig_flags & !FS_IMMUTABLE_FL;
+        // SAFETY: clearing FS_IMMUTABLE_FL on efivarfs before writing the validated 8-byte payload.
+        let rc = unsafe { libc::ioctl(fd, FS_IOC_SETFLAGS, &mut cleared) };
+        if rc != 0 {
+            return Err(format!("could not clear immutable flag on {}: {}", path.display(), std::io::Error::last_os_error()));
+        }
+    }
+    drop(file);
+
+    let write_res = fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()));
+
+    if had_immutable
+        && let Ok(reopen) = OpenOptions::new().read(true).open(path)
+    {
+        let mut restore = orig_flags;
+        // SAFETY: restoring original FS_IMMUTABLE_FL on efivarfs after write.
+        unsafe {
+            let _ = libc::ioctl(reopen.as_raw_fd(), FS_IOC_SETFLAGS, &mut restore);
+        }
+    }
+    write_res
+}
 
 fn write_sysfs(path: &Path, val: &str) -> Result<(), String> {
     fs::write(path, val).map_err(|e| format!("{}: {e}", path.display()))
@@ -182,7 +227,8 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
             };
 
             for pt in &points {
-                if !(1..=10).contains(&pt.index) || !(0..=110).contains(&pt.temp_c) {
+                let gpu_t = pt.gpu_temp_c.unwrap_or(pt.temp_c);
+                if !(1..=10).contains(&pt.index) || !(0..=110).contains(&pt.temp_c) || !(0..=110).contains(&gpu_t) {
                     return (false, format!("Point {} out of safe bounds", pt.index));
                 }
                 // Linux hwmon pwm*_auto_point*_pwm strictly accepts 0..=255 in legion_laptop.
@@ -199,8 +245,9 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
             let mut warnings = Vec::new();
             for pt in &points {
                 let idx = pt.index;
+                let gpu_t = pt.gpu_temp_c.unwrap_or(pt.temp_c);
                 let res = write_sysfs(&legion_hw.join(format!("pwm1_auto_point{idx}_temp")), &format!("{}\n", pt.temp_c))
-                    .and_then(|()| write_sysfs(&legion_hw.join(format!("pwm2_auto_point{idx}_temp")), &format!("{}\n", pt.temp_c)))
+                    .and_then(|()| write_sysfs(&legion_hw.join(format!("pwm2_auto_point{idx}_temp")), &format!("{gpu_t}\n")))
                     .and_then(|()| write_sysfs(&legion_hw.join(format!("pwm1_auto_point{idx}_pwm")), &format!("{}\n", pt.fan1_rpm)))
                     .and_then(|()| write_sysfs(&legion_hw.join(format!("pwm2_auto_point{idx}_pwm")), &format!("{}\n", pt.fan2_rpm)));
                 match res {
@@ -268,6 +315,98 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
                     if val == "1" { "Max Fan enabled (Custom Mode)" } else { "Max Fan disabled" }.to_owned(),
                 ),
                 Err(e) => (false, format!("Failed to set Max Fan: {e}")),
+            }
+        }
+
+        "set-flip-to-start" => {
+            if argv.len() != 2 || !matches!(argv[1].as_str(), "0" | "1") {
+                return (false, "Usage: set-flip-to-start <0|1>".to_owned());
+            }
+            let target = paths.flip_to_start();
+            if !target.exists() {
+                return (false, "Flip to Start UEFI variable (FBSWIF) not available".to_owned());
+            }
+            let enabled = argv[1] == "1";
+            let payload = build_flip_to_start_bytes(enabled);
+            let is_live = paths.root == Path::new("/");
+            match write_efivar_bytes(&target, &payload, is_live) {
+                Ok(()) => (
+                    true,
+                    if enabled { "Flip to Start enabled" } else { "Flip to Start disabled" }.to_owned(),
+                ),
+                Err(e) => (false, format!("Failed to set Flip to Start: {e}")),
+            }
+        }
+
+        "set-gpu-oc" => {
+            if argv.len() < 2 || argv.len() > 4 || !matches!(argv[1].as_str(), "0" | "1") {
+                return (false, "Usage: set-gpu-oc <0|1> [core_mhz] [mem_mhz]".to_owned());
+            }
+            if read_int(&paths.legion().join("issupportgpuoc")).unwrap_or(0) <= 0 {
+                return (false, "GPU Overclock is not supported by BIOS on this hardware".to_owned());
+            }
+            let target = paths.legion().join("gpu_oc");
+            if !target.exists() {
+                return (false, "gpu_oc sysfs attribute not available".to_owned());
+            }
+            let enabled = argv[1] == "1";
+            let (core_mhz, mem_mhz) = if enabled {
+                let c = match argv.get(2) {
+                    Some(s) => match s.parse::<i32>() {
+                        Ok(v) if (GPU_OC_CORE_MIN..=GPU_OC_CORE_MAX).contains(&v) => v,
+                        _ => {
+                            return (
+                                false,
+                                format!("GPU core offset out of bounds [{GPU_OC_CORE_MIN}, {GPU_OC_CORE_MAX}] MHz"),
+                            );
+                        }
+                    },
+                    None => 0,
+                };
+                let m = match argv.get(3) {
+                    Some(s) => match s.parse::<i32>() {
+                        Ok(v) if (GPU_OC_MEM_MIN..=GPU_OC_MEM_MAX).contains(&v) => v,
+                        _ => {
+                            return (
+                                false,
+                                format!("GPU memory offset out of bounds [{GPU_OC_MEM_MIN}, {GPU_OC_MEM_MAX}] MHz"),
+                            );
+                        }
+                    },
+                    None => 0,
+                };
+                (c, m)
+            } else {
+                (0, 0)
+            };
+
+            if let Err(e) = write_sysfs(&target, if enabled { "1\n" } else { "0\n" }) {
+                return (false, format!("Failed to write gpu_oc: {e}"));
+            }
+
+            if paths.root == Path::new("/") {
+                let dgpu_sleeping = find_nvidia_pci_dir(paths)
+                    .and_then(|d| read_text(&d.join("power/runtime_status")))
+                    .as_deref()
+                    == Some("suspended");
+                if dgpu_sleeping {
+                    return (
+                        true,
+                        if enabled {
+                            "BIOS GPU OC enabled (dGPU sleeping in D3cold; offsets apply when active)".to_owned()
+                        } else {
+                            "GPU Overclock disabled (dGPU sleeping)".to_owned()
+                        },
+                    );
+                }
+                if let Err(e) = nvml_set_clock_offsets(core_mhz, mem_mhz) {
+                    return (false, format!("BIOS gpu_oc updated, but {e}"));
+                }
+            }
+            if enabled {
+                (true, format!("GPU OC enabled (Core {core_mhz:+} MHz, VRAM {mem_mhz:+} MHz)"))
+            } else {
+                (true, "GPU Overclock disabled (offsets reset to 0 MHz)".to_owned())
             }
         }
 
@@ -346,11 +485,27 @@ mod tests {
         assert!(apply_action(&svec(&["set-toggle", "touchpad", "0"]), &p).0);
         assert_eq!(read_text(&p.legion().join("touchpad")).as_deref(), Some("0"));
 
-        let curve_json = r#"[{"index":1,"temp_c":50,"fan1_rpm":84,"fan2_rpm":91}]"#;
+        let curve_json = r#"[{"index":1,"temp_c":50,"gpu_temp_c":55,"fan1_rpm":84,"fan2_rpm":91}]"#;
         assert!(apply_action(&svec(&["set-fan-curve", curve_json]), &p).0);
         assert_eq!(read_text(&p.platform_profile()).as_deref(), Some("custom"));
         assert_eq!(read_text(&p.hwmon().join("hwmon1/pwm1_auto_point1_pwm")).as_deref(), Some("84"));
+        assert_eq!(read_text(&p.hwmon().join("hwmon1/pwm2_auto_point1_temp")).as_deref(), Some("55"));
         let bad_curve = r#"[{"index":1,"temp_c":50,"fan1_rpm":256,"fan2_rpm":91}]"#;
         assert!(!apply_action(&svec(&["set-fan-curve", bad_curve]), &p).0);
+
+        // Flip to Start UEFI var + GPU OC allowlist & bounds
+        fs::create_dir_all(p.flip_to_start().parent().expect("parent")).expect("mkdir");
+        fs::write(p.flip_to_start(), build_flip_to_start_bytes(false)).expect("efivar");
+        assert!(apply_action(&svec(&["set-flip-to-start", "1"]), &p).0);
+        assert_eq!(crate::hardware::read_flip_to_start(&p), Some(true));
+        assert!(!apply_action(&svec(&["set-flip-to-start", "2"]), &p).0);
+
+        write_f(p.legion().join("issupportgpuoc"), "5\n");
+        write_f(p.legion().join("gpu_oc"), "0\n");
+        assert!(apply_action(&svec(&["set-gpu-oc", "1", "100", "200"]), &p).0);
+        assert_eq!(read_text(&p.legion().join("gpu_oc")).as_deref(), Some("1"));
+        assert!(!apply_action(&svec(&["set-gpu-oc", "1", "999", "0"]), &p).0);
+        assert!(apply_action(&svec(&["set-gpu-oc", "0"]), &p).0);
+        assert_eq!(read_text(&p.legion().join("gpu_oc")).as_deref(), Some("0"));
     }
 }
