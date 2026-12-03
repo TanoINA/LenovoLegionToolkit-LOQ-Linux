@@ -70,7 +70,7 @@ fn cmd_status() -> ExitCode {
         m.fan2_rpm.map_or_else(|| "?".to_owned(), |v| v.to_string()),
     );
     println!(
-        "RAM & Disks : {}/{} GB (RAM {}C) | NVMe={:?}",
+        "RAM & Disks : {}/{} GiB (RAM {}C) | NVMe={:?}",
         m.ram_used_gb.map_or_else(|| "?".to_owned(), |v| format!("{v:.1}")),
         m.ram_total_gb.map_or_else(|| "?".to_owned(), |v| format!("{v:.1}")),
         m.ram_temp_c.map_or_else(|| "?".to_owned(), |v| format!("{v:.1}")),
@@ -79,7 +79,7 @@ fn cmd_status() -> ExitCode {
     match gpu.state {
         GpuState::Sleeping => println!("Discrete GPU: Powered Off (D3cold)"),
         GpuState::Active => println!(
-            "Discrete GPU: {} | {}C | {}W | {} MHz | {}/{} MB",
+            "Discrete GPU: {} | {}C | {}W | {} MHz | {}/{} MiB",
             gpu.name,
             gpu.temp_c.unwrap_or(0),
             gpu.power_w.unwrap_or(0.0),

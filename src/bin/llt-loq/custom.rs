@@ -1,0 +1,323 @@
+//! Custom Mode WMI limits, EC fan curve editor, and GPU overclock page.
+
+use super::*;
+
+impl LltApp {
+    pub(super) fn draw_custom(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let custom_w = (ui.available_width() - 32.0).max(320.0);
+
+        section_label(ui, "Power & Thermal Limits");
+        ui.add_space(4.0);
+        panel_frame().show(ui, |ui| {
+            ui.set_width(custom_w);
+            ui.horizontal(|ui| {
+                ui.label(text_muted("lenovo-wmi-other — only modified sliders are written, clamped to BIOS bounds.", 11.5));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.wmi_dirty.is_empty() {
+                        status_indicator(ui, COLOR_WARN, &format!("{} modified", self.wmi_dirty.len()));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            egui::Grid::new("wmi_grid").num_columns(3).min_col_width(140.0).spacing([18.0, 7.0]).show(ui, |ui| {
+                for lim in &self.wmi_limits {
+                    let val = self.wmi_values.entry(lim.key.to_owned()).or_insert(lim.default_value);
+                    let is_dirty = self.wmi_dirty.contains(lim.key);
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(290.0);
+                        ui.label(text_semibold(lim.label, 12.5, TEXT_PRIMARY));
+                        ui.label(text_mono(format!("({}–{} {})", lim.min_value, lim.max_value, lim.unit), 11.0, TEXT_MUTED));
+                    });
+                    ui.spacing_mut().slider_width = 290.0;
+                    if ui
+                        .add(egui::Slider::new(val, lim.min_value..=lim.max_value).step_by(lim.step as f64).show_value(false))
+                        .changed()
+                    {
+                        self.wmi_dirty.insert(lim.key.to_owned());
+                    }
+                    let suffix = if is_dirty {
+                        " *"
+                    } else if lim.current.is_none() {
+                        " (default)"
+                    } else {
+                        ""
+                    };
+                    let val_col = if is_dirty { ACCENT } else { TEXT_PRIMARY };
+                    ui.label(text_mono(format!("{} {}{}", *val, lim.unit, suffix), 12.0, val_col));
+                    ui.end_row();
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(primary_button("Apply Custom Limits"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if self.wmi_dirty.is_empty() {
+                        self.run_bg_action(ctx, "Switching to Custom Mode...", || {
+                            let (ok, msg) = set_power_mode("custom", false);
+                            ActionOutcome {
+                                ok,
+                                msg: if ok { "Switched to Custom Mode".to_owned() } else { msg },
+                                refresh_custom: true,
+                                ..ActionOutcome::simple(ok, String::new())
+                            }
+                        });
+                    } else {
+                        let payload: BTreeMap<String, i64> = self
+                            .wmi_dirty
+                            .iter()
+                            .filter_map(|k| self.wmi_values.get(k).map(|&v| (k.clone(), v)))
+                            .collect();
+                        self.run_bg_action(ctx, "Applying custom WMI limits...", move || {
+                            let (ok, msg) = set_custom_limits(&payload);
+                            ActionOutcome {
+                                ok,
+                                msg,
+                                refresh_custom: true,
+                                clear_wmi_dirty: ok,
+                                ..ActionOutcome::simple(ok, String::new())
+                            }
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                ui.add(egui::TextEdit::singleline(&mut self.preset_name).desired_width(136.0).hint_text("Preset name"));
+                if ui.button("Save Preset").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let name = self.preset_name.trim().to_owned();
+                    if name.is_empty() {
+                        self.set_status("Enter a preset name first", false);
+                    } else {
+                        let vals = self.wmi_values.clone();
+                        let key = name.clone();
+                        self.update_settings_on_disk(&format!("Saved preset '{name}'"), move |s| {
+                            s.custom_presets.insert(key, vals);
+                        });
+                        self.selected_preset = name;
+                    }
+                }
+                egui::ComboBox::from_id_salt("preset_cb")
+                    .width(124.0)
+                    .selected_text(if self.selected_preset.is_empty() { "Presets" } else { &self.selected_preset })
+                    .show_ui(ui, |ui| {
+                        for name in self.settings.custom_presets.keys() {
+                            ui.selectable_value(&mut self.selected_preset, name.clone(), name);
+                        }
+                    });
+                if ui.button("Load").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                    && let Some(preset) = self.settings.custom_presets.get(&self.selected_preset).cloned()
+                {
+                    for (k, v) in preset {
+                        self.wmi_values.insert(k.clone(), v);
+                        self.wmi_dirty.insert(k);
+                    }
+                    self.set_status(format!("Loaded preset '{}' (click Apply to write)", self.selected_preset), true);
+                }
+                if ui.button("Delete").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                    && !self.selected_preset.is_empty()
+                    && self.settings.custom_presets.contains_key(&self.selected_preset)
+                {
+                    let removed = std::mem::take(&mut self.selected_preset);
+                    let rm_key = removed.clone();
+                    self.update_settings_on_disk(&format!("Deleted preset '{removed}'"), move |s| {
+                        s.custom_presets.remove(&rm_key);
+                    });
+                    self.refresh_custom_page();
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+        let fan_max = self.fan_max_rpm.max(1);
+        section_label(ui, "10-Point Fan Curve");
+        ui.add_space(4.0);
+        panel_frame().show(ui, |ui| {
+            ui.set_width(custom_w);
+            ui.label(text_muted(
+                format!("legion_hwmon — PWM 0..255 maps linearly to 0..{fan_max} RPM (LOQ physical peak ~5000 RPM)."),
+                11.5,
+            ));
+            ui.add_space(8.0);
+
+            fan_curve_chart(ui, &self.fan_curve, fan_max);
+
+            ui.add_space(10.0);
+            egui::Grid::new("fan_curve_grid").num_columns(5).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+                ui.label(text_semibold("Point", 12.0, TEXT_SECONDARY));
+                ui.label(text_semibold("CPU (°C)", 12.0, TEXT_SECONDARY));
+                ui.label(text_semibold("GPU (°C)", 12.0, TEXT_SECONDARY));
+                ui.label(text_semibold("Fan 1 (PWM / ~RPM)", 12.0, TEXT_SECONDARY));
+                ui.label(text_semibold("Fan 2 (PWM / ~RPM)", 12.0, TEXT_SECONDARY));
+                ui.end_row();
+
+                for pt in &mut self.fan_curve {
+                    let mut gpu_t = pt.gpu_temp_c.unwrap_or(pt.temp_c);
+                    let rpm1 = (pt.fan1_rpm * fan_max + 127) / 255;
+                    let rpm2 = (pt.fan2_rpm * fan_max + 127) / 255;
+                    ui.label(text_mono(format!("#{:02}", pt.index), 12.0, TEXT_MUTED));
+                    ui.add(egui::DragValue::new(&mut pt.temp_c).range(0..=110).suffix("°C"));
+                    if ui.add(egui::DragValue::new(&mut gpu_t).range(0..=110).suffix("°C")).changed() {
+                        pt.gpu_temp_c = Some(gpu_t);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut pt.fan1_rpm).range(0..=255).speed(1));
+                        ui.label(text_mono(format!("~{rpm1} RPM"), 11.0, TEXT_MUTED));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut pt.fan2_rpm).range(0..=255).speed(1));
+                        ui.label(text_mono(format!("~{rpm2} RPM"), 11.0, TEXT_MUTED));
+                    });
+                    ui.end_row();
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(primary_button("Apply Fan Curve")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let pts = self.fan_curve.clone();
+                    self.run_bg_action(ctx, "Applying fan curve...", move || {
+                        let (ok, msg) = set_fan_curve(&pts);
+                        ActionOutcome::simple(ok, msg)
+                    });
+                }
+                if ui.button("Reload from EC").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.fan_curve = read_fan_curve(&self.paths);
+                    self.set_status("Reloaded fan curve from EC", true);
+                }
+                egui::ComboBox::from_id_salt("fan_reset_mode")
+                    .width(114.0)
+                    .selected_text(power_mode_label(&self.fan_reset_mode))
+                    .show_ui(ui, |ui| {
+                        for m in ["low-power", "balanced", "performance", "custom"] {
+                            ui.selectable_value(&mut self.fan_reset_mode, m.to_owned(), power_mode_label(m));
+                        }
+                    });
+                if ui.button("Reset to Defaults").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let target_mode = self.fan_reset_mode.clone();
+                    self.run_bg_action(ctx, "Resetting fan curve to defaults...", move || {
+                        let (ok, msg) = reset_fan_curve_defaults(&target_mode);
+                        ActionOutcome {
+                            ok,
+                            msg,
+                            refresh_custom: ok,
+                            ..ActionOutcome::simple(ok, String::new())
+                        }
+                    });
+                }
+            });
+        });
+
+        if self.gpu_oc.supported {
+            ui.add_space(14.0);
+            section_label(ui, "Discrete GPU Overclock");
+            ui.add_space(4.0);
+            let mut apply_oc: Option<(bool, i32, i32)> = None;
+            panel_frame().show(ui, |ui| {
+                ui.set_width(custom_w);
+                ui.horizontal(|ui| {
+                    ui.label(text_muted("Lenovo BIOS gpu_oc + NVIDIA NVML clock offsets (clamped to hardware limits).", 11.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.gpu_oc.enabled && self.gpu_oc.offsets_live {
+                            status_indicator(
+                                ui,
+                                COLOR_WARN,
+                                &format!("Active ({:+} / {:+} MHz)", self.gpu_oc.core_offset_mhz, self.gpu_oc.mem_offset_mhz),
+                            );
+                        } else if self.gpu_oc.enabled {
+                            status_indicator(ui, COLOR_WARN, "Enabled (dGPU sleeping)");
+                        } else {
+                            status_indicator(ui, TEXT_MUTED, "Stock Clocks");
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                egui::Grid::new("gpu_oc_grid").num_columns(3).min_col_width(140.0).spacing([18.0, 7.0]).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(290.0);
+                        ui.label(text_semibold("Core Clock Offset", 12.5, TEXT_PRIMARY));
+                        ui.label(text_mono(format!("({GPU_OC_CORE_MIN}..+{GPU_OC_CORE_MAX} MHz)"), 11.0, TEXT_MUTED));
+                    });
+                    ui.spacing_mut().slider_width = 290.0;
+                    ui.add(egui::Slider::new(&mut self.gpu_oc_core_mhz, GPU_OC_CORE_MIN..=GPU_OC_CORE_MAX).show_value(false));
+                    ui.label(text_mono(format!("{:+} MHz", self.gpu_oc_core_mhz), 12.0, TEXT_PRIMARY));
+                    ui.end_row();
+
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(290.0);
+                        ui.label(text_semibold("VRAM Clock Offset", 12.5, TEXT_PRIMARY));
+                        ui.label(text_mono(format!("({GPU_OC_MEM_MIN}..+{GPU_OC_MEM_MAX} MHz)"), 11.0, TEXT_MUTED));
+                    });
+                    ui.spacing_mut().slider_width = 290.0;
+                    ui.add(egui::Slider::new(&mut self.gpu_oc_mem_mhz, GPU_OC_MEM_MIN..=GPU_OC_MEM_MAX).show_value(false));
+                    ui.label(text_mono(format!("{:+} MHz", self.gpu_oc_mem_mhz), 12.0, TEXT_PRIMARY));
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("Apply GPU OC")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        apply_oc = Some((true, self.gpu_oc_core_mhz, self.gpu_oc_mem_mhz));
+                    }
+                    if ui.button("Reset 0 MHz").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.gpu_oc_core_mhz = 0;
+                        self.gpu_oc_mem_mhz = 0;
+                        apply_oc = Some((false, 0, 0));
+                    }
+                });
+            });
+            if let Some((en, core, mem)) = apply_oc {
+                self.update_settings_on_disk("Saved GPU OC offsets", move |s| {
+                    s.gpu_oc_core_mhz = core;
+                    s.gpu_oc_mem_mhz = mem;
+                });
+                self.run_bg_action(ctx, if en { "Applying GPU Overclock..." } else { "Disabling GPU Overclock..." }, move || {
+                    let (ok, msg) = set_gpu_oc(en, core, mem);
+                    ActionOutcome {
+                        ok,
+                        msg,
+                        refresh_custom: true,
+                        ..ActionOutcome::simple(ok, String::new())
+                    }
+                });
+            }
+        }
+
+        ui.add_space(14.0);
+        let mut mf = self.max_fan.unwrap_or(false);
+        let mut mf_changed = false;
+        let mf_avail = self.max_fan.is_some();
+        settings_group(ui, |ui, gw| {
+            setting_row(
+                ui,
+                gw,
+                Some("fan"),
+                "Max Fan (Full Speed)",
+                "Run both fans at 100% via WMI3 (switches to Custom Mode for EC 0x5508 safety)",
+                50.0,
+                |ui| {
+                    ui.add_enabled_ui(mf_avail, |ui| {
+                        if toggle_switch(ui, &mut mf).changed() {
+                            mf_changed = true;
+                        }
+                    });
+                },
+            );
+        });
+        if mf_changed {
+            self.run_bg_action(ctx, "Updating Max Fan...", move || {
+                let (ok, msg) = set_fan_fullspeed(mf);
+                ActionOutcome {
+                    ok,
+                    msg,
+                    refresh_custom: true,
+                    ..ActionOutcome::simple(ok, String::new())
+                }
+            });
+        }
+    }
+
+}

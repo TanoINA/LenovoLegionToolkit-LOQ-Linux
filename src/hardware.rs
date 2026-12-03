@@ -146,8 +146,14 @@ impl SysfsPaths {
     pub fn proc(&self) -> PathBuf {
         self.root.join("proc")
     }
-    pub fn cpu0_freq(&self) -> PathBuf {
-        self.root.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+    pub fn cpus(&self) -> PathBuf {
+        self.root.join("sys/devices/system/cpu")
+    }
+    pub fn thermal(&self) -> PathBuf {
+        self.root.join("sys/class/thermal")
+    }
+    pub fn nvme(&self) -> PathBuf {
+        self.root.join("sys/class/nvme")
     }
     pub fn backlight(&self) -> PathBuf {
         self.root.join("sys/class/backlight")
@@ -175,10 +181,26 @@ pub fn read_int(path: &Path) -> Option<i64> {
     read_text(path)?.parse::<i64>().ok()
 }
 
+fn trailing_number(name: &str) -> Option<u32> {
+    let digits_start = name.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    (digits_start < name.len()).then(|| name[digits_start..].parse().ok()).flatten()
+}
+
+fn sort_by_numeric_suffix(dirs: &mut [PathBuf]) {
+    dirs.sort_by(|a, b| {
+        let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        match (trailing_number(na), trailing_number(nb)) {
+            (Some(ia), Some(ib)) => ia.cmp(&ib).then_with(|| na.cmp(nb)),
+            _ => na.cmp(nb),
+        }
+    });
+}
+
 pub fn find_hwmon(name: &str, paths: &SysfsPaths) -> Option<PathBuf> {
     let entries = fs::read_dir(paths.hwmon()).ok()?;
     let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-    dirs.sort();
+    sort_by_numeric_suffix(&mut dirs);
     dirs.into_iter()
         .find(|d| read_text(&d.join("name")).as_deref() == Some(name))
 }
@@ -261,14 +283,17 @@ pub fn read_battery(paths: &SysfsPaths) -> BatteryInfo {
     let e_full = bat_dir.as_ref().and_then(|d| read_int(&d.join("energy_full")));
     let e_design = bat_dir.as_ref().and_then(|d| read_int(&d.join("energy_full_design")));
     let p_now = bat_dir.as_ref().and_then(|d| read_int(&d.join("power_now")));
+    let c_now = bat_dir.as_ref().and_then(|d| read_int(&d.join("current_now")));
     let v_now = bat_dir.as_ref().and_then(|d| read_int(&d.join("voltage_now")));
     let status = bat_dir
         .as_ref()
         .and_then(|d| read_text(&d.join("status")))
         .unwrap_or_else(|| if bat_dir.is_some() { "Unknown".to_owned() } else { "Missing".to_owned() });
 
-    let power_w = p_now.map(|p| {
-        let w = (p.abs() as f64) / 1_000_000.0;
+    let raw_watts = p_now
+        .map(|p| (p.abs() as f64) / 1_000_000.0)
+        .or_else(|| Some(((c_now?.abs() as f64) * (v_now?.abs() as f64)) / 1_000_000_000_000.0));
+    let power_w = raw_watts.map(|w| {
         let signed = if status.eq_ignore_ascii_case("discharging") { -w } else { w };
         (signed * 100.0).round() / 100.0
     });
@@ -302,6 +327,7 @@ pub struct SystemMetrics {
     pub cpu_model: String,
     pub cpu_util_percent: Option<u8>,
     pub cpu_clock_ghz: Option<f64>,
+    pub cpu_avg_clock_ghz: Option<f64>,
     pub cpu_temp_c: Option<f64>,
     pub pch_temp_c: Option<f64>,
     pub fan1_rpm: Option<i64>,
@@ -312,34 +338,40 @@ pub struct SystemMetrics {
     pub disk_temps_c: Vec<f64>,
 }
 
-static LAST_CPU_STAT: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static LAST_CPU_STAT: Mutex<Option<(u64, u64, Option<u8>)>> = Mutex::new(None);
 static CPU_MODEL_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
 
-fn read_cpu_util(paths: &SysfsPaths) -> Option<u8> {
-    let raw = read_text(&paths.proc().join("stat"))?;
+fn compute_cpu_util(raw: &str, state: &mut Option<(u64, u64, Option<u8>)>) -> Option<u8> {
     let first = raw.lines().next()?;
     let mut toks = first.split_whitespace();
     if toks.next()? != "cpu" {
         return None;
     }
-    let nums: Vec<u64> = toks.take(7).filter_map(|t| t.parse().ok()).collect();
+    let nums: Vec<u64> = toks.take(8).filter_map(|t| t.parse().ok()).collect();
     if nums.len() < 4 {
         return None;
     }
     let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
     let total: u64 = nums.iter().sum();
-    let mut guard = LAST_CPU_STAT.lock().ok()?;
-    let prev = guard.replace((total, idle));
-    let Some((pt, pi)) = prev else {
-        return Some(0);
+    let Some((pt, pi, last_pct)) = *state else {
+        *state = Some((total, idle, None));
+        return None;
     };
-    if total <= pt {
-        return Some(0);
+    let dt = total.saturating_sub(pt);
+    // Keep last valid sample when polled right after an action so tiny jiffy deltas do not spike or drop to 0%.
+    if dt < 20 {
+        return last_pct;
     }
-    let dt = total - pt;
     let di = idle.saturating_sub(pi);
-    let pct = (((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0).round() as u8;
-    Some(pct.min(100))
+    let pct = ((((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0).round() as u8).min(100);
+    *state = Some((total, idle, Some(pct)));
+    Some(pct)
+}
+
+fn read_cpu_util(paths: &SysfsPaths) -> Option<u8> {
+    let raw = read_text(&paths.proc().join("stat"))?;
+    let mut guard = LAST_CPU_STAT.lock().ok()?;
+    compute_cpu_util(&raw, &mut guard)
 }
 
 fn read_cpu_model(paths: &SysfsPaths) -> String {
@@ -397,11 +429,111 @@ fn read_ram_gb(paths: &SysfsPaths) -> (Option<f64>, Option<f64>) {
     }
 }
 
+fn read_cpu_clocks_ghz(paths: &SysfsPaths) -> (Option<f64>, Option<f64>) {
+    let Ok(entries) = fs::read_dir(paths.cpus()) else {
+        return (None, None);
+    };
+    let mut max_khz: i64 = 0;
+    let mut sum_khz: i64 = 0;
+    let mut count: i64 = 0;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("cpu") else { continue };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Some(khz) = read_int(&entry.path().join("cpufreq/scaling_cur_freq"))
+            && khz > 0
+        {
+            max_khz = max_khz.max(khz);
+            sum_khz += khz;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return (None, None);
+    }
+    let to_ghz = |khz: f64| (khz / 10_000.0).round() / 100.0;
+    (Some(to_ghz(max_khz as f64)), Some(to_ghz(sum_khz as f64 / count as f64)))
+}
+
+fn read_board_temp_mc(paths: &SysfsPaths, hw_by_name: &BTreeMap<String, Vec<PathBuf>>) -> Option<i64> {
+    if let Some((_, dirs)) = hw_by_name.iter().find(|(name, _)| name.starts_with("pch_"))
+        && let Some(mc) = dirs.first().and_then(|d| read_int(&d.join("temp1_input")))
+    {
+        return Some(mc);
+    }
+    // Lenovo Intel laptops expose a frozen 27800 mC (301 K) acpitz stub; prefer live SEN2/SEN4 board zones.
+    if let Ok(entries) = fs::read_dir(paths.thermal()) {
+        let mut zones: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        sort_by_numeric_suffix(&mut zones);
+        let mut sen4 = None;
+        for z in zones {
+            match read_text(&z.join("type")).as_deref() {
+                Some("SEN2") => {
+                    if let Some(t) = read_int(&z.join("temp")) {
+                        return Some(t);
+                    }
+                }
+                Some("SEN4") if sen4.is_none() => {
+                    sen4 = read_int(&z.join("temp"));
+                }
+                _ => {}
+            }
+        }
+        if sen4.is_some() {
+            return sen4;
+        }
+    }
+    hw_by_name
+        .get("acpitz")
+        .and_then(|v| v.first())
+        .and_then(|d| read_int(&d.join("temp1_input")))
+        .filter(|&t| t != 27_800)
+}
+
+fn read_nvme_temps_c(paths: &SysfsPaths, hw_by_name: &BTreeMap<String, Vec<PathBuf>>) -> Vec<f64> {
+    let mut by_ctrl = Vec::new();
+    if let Ok(entries) = fs::read_dir(paths.nvme()) {
+        let mut ctrls: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        sort_by_numeric_suffix(&mut ctrls);
+        for ctrl in ctrls {
+            if let Ok(sub) = fs::read_dir(&ctrl) {
+                let mut hws: Vec<PathBuf> = sub
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|s| s.starts_with("hwmon"))
+                    })
+                    .collect();
+                sort_by_numeric_suffix(&mut hws);
+                if let Some(t) = hws.first().and_then(|h| read_int(&h.join("temp1_input"))) {
+                    by_ctrl.push((t as f64 / 100.0).round() / 10.0);
+                }
+            }
+        }
+    }
+    if !by_ctrl.is_empty() {
+        return by_ctrl;
+    }
+    hw_by_name
+        .get("nvme")
+        .map(|dirs| {
+            dirs.iter()
+                .filter_map(|d| read_int(&d.join("temp1_input")).map(|t| (t as f64 / 100.0).round() / 10.0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn read_system_metrics(paths: &SysfsPaths) -> SystemMetrics {
     let mut hw_by_name: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     if let Ok(entries) = fs::read_dir(paths.hwmon()) {
         let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-        dirs.sort();
+        sort_by_numeric_suffix(&mut dirs);
         for d in dirs {
             if let Some(name) = read_text(&d.join("name")) {
                 hw_by_name.entry(name).or_default().push(d);
@@ -411,13 +543,12 @@ pub fn read_system_metrics(paths: &SysfsPaths) -> SystemMetrics {
 
     let legion_hw = hw_by_name.get("legion_hwmon").and_then(|v| v.first());
     let core_hw = hw_by_name.get("coretemp").and_then(|v| v.first());
-    let acpitz_hw = hw_by_name.get("acpitz").and_then(|v| v.first());
 
     let cpu_mc = core_hw
         .and_then(|d| read_int(&d.join("temp1_input")))
         .or_else(|| legion_hw.and_then(|d| read_int(&d.join("temp1_input"))));
-    let pch_mc = acpitz_hw.and_then(|d| read_int(&d.join("temp1_input")));
-    let freq_khz = read_int(&paths.cpu0_freq());
+    let pch_mc = read_board_temp_mc(paths, &hw_by_name);
+    let (cpu_clock_ghz, cpu_avg_clock_ghz) = read_cpu_clocks_ghz(paths);
     let (ram_used_gb, ram_total_gb) = read_ram_gb(paths);
 
     let ram_temp_c = hw_by_name
@@ -429,19 +560,13 @@ pub fn read_system_metrics(paths: &SysfsPaths) -> SystemMetrics {
         })
         .map(|t| (t * 10.0).round() / 10.0);
 
-    let disk_temps_c = hw_by_name
-        .get("nvme")
-        .map(|dirs| {
-            dirs.iter()
-                .filter_map(|d| read_int(&d.join("temp1_input")).map(|t| ((t as f64 / 100.0).round()) / 10.0))
-                .collect()
-        })
-        .unwrap_or_default();
+    let disk_temps_c = read_nvme_temps_c(paths, &hw_by_name);
 
     SystemMetrics {
         cpu_model: read_cpu_model(paths),
         cpu_util_percent: read_cpu_util(paths),
-        cpu_clock_ghz: freq_khz.map(|k| ((k as f64 / 10_000.0).round()) / 100.0),
+        cpu_clock_ghz,
+        cpu_avg_clock_ghz,
         cpu_temp_c: cpu_mc.map(|t| ((t as f64 / 100.0).round()) / 10.0),
         pch_temp_c: pch_mc.map(|t| ((t as f64 / 100.0).round()) / 10.0),
         fan1_rpm: legion_hw.and_then(|d| read_int(&d.join("fan1_input"))),
@@ -961,14 +1086,128 @@ pub fn nvml_set_clock_offsets(core_mhz: i32, mem_mhz: i32) -> Result<(), String>
     }
 }
 
+#[repr(C)]
+struct NvmlUtilization {
+    gpu: libc::c_uint,
+    memory: libc::c_uint,
+}
+
+#[repr(C)]
+struct NvmlMemory {
+    total: libc::c_ulonglong,
+    free: libc::c_ulonglong,
+    used: libc::c_ulonglong,
+}
+
+type NvmlGetNameFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_char, libc::c_uint) -> libc::c_int;
+type NvmlGetU32WithTypeFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_uint, *mut libc::c_uint) -> libc::c_int;
+type NvmlGetU32Fn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_uint) -> libc::c_int;
+type NvmlGetUtilFn = unsafe extern "C" fn(*mut libc::c_void, *mut NvmlUtilization) -> libc::c_int;
+type NvmlGetMemFn = unsafe extern "C" fn(*mut libc::c_void, *mut NvmlMemory) -> libc::c_int;
+
+struct NvmlTelemetry {
+    name: String,
+    temp_c: Option<u32>,
+    util_percent: Option<u32>,
+    power_w: Option<f64>,
+    vram_used_mb: Option<u32>,
+    vram_total_mb: Option<u32>,
+    clock_mhz: Option<u32>,
+    max_clock_mhz: Option<u32>,
+    pstate: String,
+}
+
+fn nvml_read_gpu_telemetry() -> Option<NvmlTelemetry> {
+    let nvml = NvmlLib::load()?;
+    // SAFETY: looking up documented NVML telemetry symbols from our loaded handle and calling with valid pointers.
+    unsafe {
+        let sym = |name: &std::ffi::CStr| -> Option<*mut libc::c_void> {
+            let ptr = libc::dlsym(nvml.handle, name.as_ptr());
+            (!ptr.is_null()).then_some(ptr)
+        };
+        let get_name: NvmlGetNameFn = std::mem::transmute(sym(c"nvmlDeviceGetName")?);
+        let get_temp: NvmlGetU32WithTypeFn = std::mem::transmute(sym(c"nvmlDeviceGetTemperature")?);
+        let get_util: NvmlGetUtilFn = std::mem::transmute(sym(c"nvmlDeviceGetUtilizationRates")?);
+        let get_power: NvmlGetU32Fn = std::mem::transmute(sym(c"nvmlDeviceGetPowerUsage")?);
+        let get_mem: NvmlGetMemFn = std::mem::transmute(sym(c"nvmlDeviceGetMemoryInfo")?);
+        let get_clk: NvmlGetU32WithTypeFn = std::mem::transmute(sym(c"nvmlDeviceGetClockInfo")?);
+        let get_max_clk: NvmlGetU32WithTypeFn = std::mem::transmute(sym(c"nvmlDeviceGetMaxClockInfo")?);
+        let get_pstate: NvmlGetU32Fn = std::mem::transmute(sym(c"nvmlDeviceGetPerformanceState")?);
+
+        if (nvml.init)() != 0 {
+            return None;
+        }
+        let mut dev = std::ptr::null_mut();
+        let res = if (nvml.get_handle)(0, &mut dev) == 0 && !dev.is_null() {
+            let mut name_buf = [0 as libc::c_char; 96];
+            let name = if get_name(dev, name_buf.as_mut_ptr(), name_buf.len() as libc::c_uint) == 0 {
+                std::ffi::CStr::from_ptr(name_buf.as_ptr())
+                    .to_string_lossy()
+                    .replace("NVIDIA ", "")
+            } else {
+                "NVIDIA dGPU".to_owned()
+            };
+
+            let mut temp: libc::c_uint = 0;
+            let temp_c = (get_temp(dev, 0, &mut temp) == 0).then_some(temp);
+
+            let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+            let util_percent = (get_util(dev, &mut util) == 0).then_some(util.gpu);
+
+            let mut mw: libc::c_uint = 0;
+            let power_w = (get_power(dev, &mut mw) == 0).then(|| ((mw as f64) / 100.0).round() / 10.0);
+
+            let mut mem = NvmlMemory { total: 0, free: 0, used: 0 };
+            let (vram_used_mb, vram_total_mb) = if get_mem(dev, &mut mem) == 0 {
+                (Some((mem.used / (1024 * 1024)) as u32), Some((mem.total / (1024 * 1024)) as u32))
+            } else {
+                (None, None)
+            };
+
+            let mut clk: libc::c_uint = 0;
+            let clock_mhz = (get_clk(dev, 0, &mut clk) == 0).then_some(clk);
+
+            let mut max_clk: libc::c_uint = 0;
+            let max_clock_mhz = (get_max_clk(dev, 0, &mut max_clk) == 0).then_some(max_clk);
+
+            let mut ps: libc::c_uint = 32;
+            let pstate = if get_pstate(dev, &mut ps) == 0 && ps <= 15 {
+                format!("P{ps}")
+            } else {
+                String::new()
+            };
+
+            Some(NvmlTelemetry {
+                name,
+                temp_c,
+                util_percent,
+                power_w,
+                vram_used_mb,
+                vram_total_mb,
+                clock_mhz,
+                max_clock_mhz,
+                pstate,
+            })
+        } else {
+            None
+        };
+        let _ = (nvml.shutdown)();
+        res
+    }
+}
+
+pub fn is_dgpu_sleeping(paths: &SysfsPaths) -> bool {
+    find_nvidia_pci_dir(paths)
+        .and_then(|d| read_text(&d.join("power/runtime_status")))
+        .as_deref()
+        == Some("suspended")
+}
+
 pub fn read_gpu_oc_info(paths: &SysfsPaths) -> GpuOcInfo {
     let supported = read_int(&paths.legion().join("issupportgpuoc")).is_some_and(|v| v > 0);
     let enabled = read_int(&paths.legion().join("gpu_oc")) == Some(1);
     let ac_fit = read_int(&paths.legion().join("isacfitforoc")).is_none_or(|v| v != 0);
-    let dgpu_sleeping = find_nvidia_pci_dir(paths)
-        .and_then(|d| read_text(&d.join("power/runtime_status")))
-        .as_deref()
-        == Some("suspended");
+    let dgpu_sleeping = is_dgpu_sleeping(paths);
     let live_offsets = if supported && !dgpu_sleeping && paths.root == Path::new("/") {
         nvml_get_clock_offsets()
     } else {
@@ -1244,42 +1483,77 @@ pub fn read_gpu_info(paths: &SysfsPaths) -> GpuInfo {
     read_gpu_info_ex(paths, true)
 }
 
-/// Polls NVIDIA telemetry without waking D3cold. Passing `include_pmon = false` skips the
-/// ~67ms `nvidia-smi pmon -c 1` subprocess on lightweight periodic GUI refreshes.
-pub fn read_gpu_info_ex(paths: &SysfsPaths, include_pmon: bool) -> GpuInfo {
-    if let Some(pci_dir) = find_nvidia_pci_dir(paths)
-        && read_text(&pci_dir.join("power/runtime_status")).as_deref() == Some("suspended")
+static LAST_GPU_NAME: Mutex<Option<String>> = Mutex::new(None);
+
+fn cache_gpu_name(name: &str) {
+    if !name.is_empty()
+        && let Ok(mut g) = LAST_GPU_NAME.lock()
     {
+        *g = Some(name.to_owned());
+    }
+}
+
+fn cached_gpu_name() -> String {
+    LAST_GPU_NAME
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| "NVIDIA dGPU".to_owned())
+}
+
+/// Polls NVIDIA telemetry without waking D3cold. Uses direct NVML when available (0 subprocesses
+/// when `include_pmon = false`) and falls back to `nvidia-smi` if NVML is unavailable.
+pub fn read_gpu_info_ex(paths: &SysfsPaths, include_pmon: bool) -> GpuInfo {
+    if is_dgpu_sleeping(paths) {
         return GpuInfo {
             state: GpuState::Sleeping,
-            name: "GeForce RTX 5050 Laptop GPU".to_owned(),
+            name: cached_gpu_name(),
             rtd3_status: "Enabled (D3cold)".to_owned(),
             ..GpuInfo::default()
         };
     }
 
-    let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total,clocks.gr,clocks.max.gr,pstate",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+    let telemetry = if paths.root == Path::new("/") {
+        nvml_read_gpu_telemetry()
+    } else {
+        None
+    }
+    .or_else(|| {
+        let out = Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=name,temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total,clocks.gr,clocks.max.gr,pstate",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first_line = stdout.lines().next()?;
+        let parts: Vec<&str> = first_line.split(',').map(str::trim).collect();
+        if parts.len() < 9 {
+            return None;
+        }
+        let to_u32 = |s: &str| s.parse::<f64>().ok().map(|v| v.round() as u32);
+        let to_f64 = |s: &str| s.parse::<f64>().ok().map(|v| (v * 10.0).round() / 10.0);
+        Some(NvmlTelemetry {
+            name: parts[0].replace("NVIDIA ", ""),
+            temp_c: to_u32(parts[1]),
+            util_percent: to_u32(parts[2]),
+            power_w: to_f64(parts[3]),
+            vram_used_mb: to_u32(parts[4]),
+            vram_total_mb: to_u32(parts[5]),
+            clock_mhz: to_u32(parts[6]),
+            max_clock_mhz: to_u32(parts[7]),
+            pstate: parts[8].to_owned(),
+        })
+    });
+
+    let Some(t) = telemetry else {
         return GpuInfo::default();
     };
-    if !out.status.success() {
-        return GpuInfo::default();
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let Some(first_line) = stdout.lines().next() else {
-        return GpuInfo::default();
-    };
-    let parts: Vec<&str> = first_line.split(',').map(str::trim).collect();
-    if parts.len() < 9 {
-        return GpuInfo::default();
-    }
-    let to_u32 = |s: &str| s.parse::<f64>().ok().map(|v| v.round() as u32);
-    let to_f64 = |s: &str| s.parse::<f64>().ok().map(|v| (v * 10.0).round() / 10.0);
+    cache_gpu_name(&t.name);
 
     let comp_csv = if include_pmon {
         Command::new("nvidia-smi")
@@ -1307,15 +1581,15 @@ pub fn read_gpu_info_ex(paths: &SysfsPaths, include_pmon: bool) -> GpuInfo {
 
     GpuInfo {
         state: GpuState::Active,
-        name: parts[0].replace("NVIDIA ", ""),
-        temp_c: to_u32(parts[1]),
-        util_percent: to_u32(parts[2]),
-        power_w: to_f64(parts[3]),
-        vram_used_mb: to_u32(parts[4]),
-        vram_total_mb: to_u32(parts[5]),
-        clock_mhz: to_u32(parts[6]),
-        max_clock_mhz: to_u32(parts[7]),
-        pstate: parts[8].to_owned(),
+        name: t.name,
+        temp_c: t.temp_c,
+        util_percent: t.util_percent,
+        power_w: t.power_w,
+        vram_used_mb: t.vram_used_mb,
+        vram_total_mb: t.vram_total_mb,
+        clock_mhz: t.clock_mhz,
+        max_clock_mhz: t.max_clock_mhz,
+        pstate: t.pstate,
         process_entries: if include_pmon {
             parse_gpu_processes(&comp_csv, &pmon_out)
         } else {
@@ -1949,5 +2223,56 @@ mod tests {
         write_file(p.pci_devices().join("0000:01:00.0/power/runtime_status"), "suspended\n");
         let info = read_gpu_info(&p);
         assert_eq!(info.state, GpuState::Sleeping);
+        assert_ne!(info.name, "GeForce RTX 5050 Laptop GPU");
+    }
+
+    #[test]
+    fn telemetry_reads_multicore_clocks_numeric_hwmon_board_temp_cpu_util_and_battery_fallback() {
+        let dir = tempdir().expect("tempdir");
+        let p = SysfsPaths::new(dir.path());
+
+        // Multi-core cpufreq: cpu0 parked at 0.80 GHz while cpu1 boosts to 3.80 GHz
+        write_file(p.cpus().join("cpu0/cpufreq/scaling_cur_freq"), "800000\n");
+        write_file(p.cpus().join("cpu1/cpufreq/scaling_cur_freq"), "3800000\n");
+
+        // Frozen acpitz 27800 mC stub must be ignored in favor of live SEN2 thermal zone
+        write_file(p.hwmon().join("hwmon1/name"), "acpitz\n");
+        write_file(p.hwmon().join("hwmon1/temp1_input"), "27800\n");
+        write_file(p.thermal().join("thermal_zone2/type"), "SEN2\n");
+        write_file(p.thermal().join("thermal_zone2/temp"), "45200\n");
+
+        // Numeric hwmon sort: hwmon2 must sort before hwmon10
+        write_file(p.hwmon().join("hwmon10/name"), "nvme\n");
+        write_file(p.hwmon().join("hwmon10/temp1_input"), "49000\n");
+        write_file(p.hwmon().join("hwmon2/name"), "nvme\n");
+        write_file(p.hwmon().join("hwmon2/temp1_input"), "41000\n");
+
+        // RAM GiB calculation
+        write_file(
+            p.proc().join("meminfo"),
+            "MemTotal:       28419888 kB\nMemAvailable:   19833252 kB\n",
+        );
+
+        let m = read_system_metrics(&p);
+        assert_eq!(m.cpu_clock_ghz, Some(3.8));
+        assert_eq!(m.cpu_avg_clock_ghz, Some(2.3));
+        assert_eq!(m.pch_temp_c, Some(45.2));
+        assert_eq!(m.disk_temps_c, vec![41.0, 49.0]);
+        assert_eq!(m.ram_total_gb, Some(27.1));
+        assert_eq!(m.ram_used_gb, Some(8.2));
+
+        // CPU util: first sample -> None, valid delta -> 50%, tiny delta -> keeps 50% instead of 0%
+        let mut st = None;
+        assert_eq!(compute_cpu_util("cpu  100 0 0 100 0 0 0 0\n", &mut st), None);
+        assert_eq!(compute_cpu_util("cpu  150 0 0 150 0 0 0 0\n", &mut st), Some(50));
+        assert_eq!(compute_cpu_util("cpu  151 0 0 151 0 0 0 0\n", &mut st), Some(50));
+
+        // Battery fallback to current_now * voltage_now when power_now is missing
+        write_file(p.power_supply().join("BAT0/type"), "Battery\n");
+        write_file(p.power_supply().join("BAT0/status"), "Discharging\n");
+        write_file(p.power_supply().join("BAT0/current_now"), "1500000\n");
+        write_file(p.power_supply().join("BAT0/voltage_now"), "12000000\n");
+        let bat = read_battery(&p);
+        assert_eq!(bat.power_w, Some(-18.0));
     }
 }

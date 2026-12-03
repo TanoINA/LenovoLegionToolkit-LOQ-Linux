@@ -8,8 +8,7 @@ use std::path::Path;
 use crate::hardware::{
     FanCurvePoint, GPU_OC_CORE_MAX, GPU_OC_CORE_MIN, GPU_OC_MEM_MAX, GPU_OC_MEM_MIN,
     GPU_WORKING_MODES, POWER_MODES, SysfsPaths, WMI_LIMIT_LABELS, build_flip_to_start_bytes,
-    find_hwmon, find_nvidia_pci_dir, nvml_set_clock_offsets, power_mode_wmi_id, read_int,
-    read_text,
+    find_hwmon, is_dgpu_sleeping, nvml_set_clock_offsets, power_mode_wmi_id, read_int, read_text,
 };
 
 const ALLOWED_TOGGLES: [&str; 4] = ["fn_lock", "camera_power", "touchpad", "winkey"];
@@ -385,11 +384,7 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
             }
 
             if paths.root == Path::new("/") {
-                let dgpu_sleeping = find_nvidia_pci_dir(paths)
-                    .and_then(|d| read_text(&d.join("power/runtime_status")))
-                    .as_deref()
-                    == Some("suspended");
-                if dgpu_sleeping {
+                if is_dgpu_sleeping(paths) {
                     return (
                         true,
                         if enabled {
