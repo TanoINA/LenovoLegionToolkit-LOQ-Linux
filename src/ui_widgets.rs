@@ -471,7 +471,7 @@ pub fn setting_row(
 ) {
     let pad_x = 14.0;
     let inner_w = (group_w - pad_x * 2.0).max(180.0);
-    let r_w = right_w.min((inner_w * 0.62).max(60.0));
+    let r_w = right_w.min((inner_w - 190.0).max(60.0));
     let l_w = (inner_w - r_w - 10.0).max(90.0);
 
     Frame::new()
@@ -526,6 +526,7 @@ pub fn kv_group_row(ui: &mut Ui, group_w: f32, label: &str, subtitle: &str, valu
 /// Flat native Qt/KDE segmented button strip — exact tight width, strictly left-to-right, no neon glow.
 pub fn segmented_bar<K: Copy + PartialEq>(
     ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
     options: &[(K, &str, Option<Color32>)],
     current: K,
 ) -> Option<K> {
@@ -570,6 +571,7 @@ pub fn segmented_bar<K: Copy + PartialEq>(
         );
     }
 
+    let base_id = ui.id().with(("seg_bar", id_salt));
     let mut clicked = None;
     let mut cursor_x = track_rect.left() + pad_outer;
     for (idx, (key, dot_opt, active, galley, dot_w, seg_w)) in items.into_iter().enumerate() {
@@ -579,7 +581,7 @@ pub fn segmented_bar<K: Copy + PartialEq>(
         );
         cursor_x += seg_w + gap;
 
-        let id = ui.id().with(("seg_bar", track_rect.min.x as i32, track_rect.min.y as i32, idx));
+        let id = base_id.with(idx);
         let resp = ui
             .interact(seg_rect, id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);

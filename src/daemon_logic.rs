@@ -78,6 +78,20 @@ struct RuleSnapshot {
     speaker_muted: Option<bool>,
 }
 
+impl RuleSnapshot {
+    fn is_empty(&self) -> bool {
+        self.power_mode.is_none()
+            && self.refresh_rate_hz.is_none()
+            && self.brightness_pct.is_none()
+            && self.rgb_brightness.is_none()
+            && self.rgb_profile.is_none()
+            && self.battery_mode.is_none()
+            && self.max_fan.is_none()
+            && self.mic_muted.is_none()
+            && self.speaker_muted.is_none()
+    }
+}
+
 struct EngineState {
     last_ac: Option<bool>,
     last_mode: Option<String>,
@@ -87,7 +101,7 @@ struct EngineState {
     last_airplane: Option<bool>,
     last_mic_muted: Option<bool>,
     last_rgb_state: Option<(u8, u8)>,
-    mic_poll_countdown: u8,
+    toggles_poll_countdown: u8,
     last_power_apply: Option<Instant>,
     hz_retries_left: u8,
     active_rules: BTreeSet<String>,
@@ -111,7 +125,7 @@ impl AutomationEngine {
                 last_airplane: None,
                 last_mic_muted: None,
                 last_rgb_state: None,
-                mic_poll_countdown: 0,
+                toggles_poll_countdown: 0,
                 last_power_apply: None,
                 hz_retries_left: 0,
                 active_rules: BTreeSet::new(),
@@ -122,8 +136,8 @@ impl AutomationEngine {
         }
     }
 
-    fn observe_toggles(&self, st: &mut EngineState, settings: &Settings, reason: &str) {
-        // Skip ~9ms of ACPI/WMI sysfs reads per daemon tick when OSD notifications are disabled.
+    fn observe_toggles(&self, st: &mut EngineState, settings: &Settings, reason: &str, eager_hw: bool) {
+        // Skip ACPI/WMI sysfs reads when OSD notifications are disabled.
         if !settings.notify_power_mode {
             st.last_toggles = None;
             st.last_caps_lock = None;
@@ -131,26 +145,37 @@ impl AutomationEngine {
             st.last_airplane = None;
             st.last_mic_muted = None;
             st.last_rgb_state = None;
+            st.toggles_poll_countdown = 0;
             return;
         }
-        let cur = read_toggles(&self.paths);
-        if let Some(ref prev) = st.last_toggles {
-            for (name, p, c) in [
-                ("Fn Lock", prev.fn_lock, cur.fn_lock),
-                ("Touchpad", prev.touchpad, cur.touchpad),
-                ("Win Key", prev.winkey, cur.winkey),
-                ("Camera", prev.camera_power, cur.camera_power),
-            ] {
-                if let (Some(pv), Some(cv)) = (p, c)
-                    && pv != cv
-                {
-                    let kind = if cv { OsdKind::ToggleOn } else { OsdKind::ToggleOff };
-                    let state_str = if cv { "Enabled" } else { "Disabled" };
-                    (self.cb.notify)(kind, &format!("{name} {state_str}"), settings);
+
+        // ACPI EC toggle reads (~4-8ms kernel time): immediate on hardware/hotkey/AC events,
+        // throttled to every 5th idle poll tick (~10s fallback) so idle CPU stays near zero.
+        let check_toggles =
+            eager_hw || reason != "ac-poll" || st.toggles_poll_countdown == 0;
+        if check_toggles {
+            st.toggles_poll_countdown = 4;
+            let cur = read_toggles(&self.paths);
+            if let Some(ref prev) = st.last_toggles {
+                for (name, p, c) in [
+                    ("Fn Lock", prev.fn_lock, cur.fn_lock),
+                    ("Touchpad", prev.touchpad, cur.touchpad),
+                    ("Win Key", prev.winkey, cur.winkey),
+                    ("Camera", prev.camera_power, cur.camera_power),
+                ] {
+                    if let (Some(pv), Some(cv)) = (p, c)
+                        && pv != cv
+                    {
+                        let kind = if cv { OsdKind::ToggleOn } else { OsdKind::ToggleOff };
+                        let state_str = if cv { "Enabled" } else { "Disabled" };
+                        (self.cb.notify)(kind, &format!("{name} {state_str}"), settings);
+                    }
                 }
             }
+            st.last_toggles = Some(cur);
+        } else {
+            st.toggles_poll_countdown -= 1;
         }
-        st.last_toggles = Some(cur);
 
         // Caps Lock & Num Lock LED sysfs (pure memory-mapped sysfs, ~0.1ms).
         let (caps, num) = read_key_locks(&self.paths);
@@ -180,10 +205,9 @@ impl AutomationEngine {
         }
         st.last_airplane = airplane;
 
-        // Microphone mute check: immediately on hw-event/startup, throttled to every 3rd poll tick otherwise.
-        let check_mic = reason == "hw-event" || reason == "startup" || st.mic_poll_countdown == 0;
-        if check_mic {
-            st.mic_poll_countdown = 2;
+        // Microphone mute & Spectrum RGB probes only run on startup or Ideapad hotkey events
+        // (zero idle wpctl subprocess spawns and zero unrelated HID I/O on AC/Fn+Q events).
+        if reason == "hotkey" || reason == "startup" {
             if let Some(curr_mic) = (self.cb.read_mic_muted)() {
                 if let Some(prev_mic) = st.last_mic_muted
                     && prev_mic != curr_mic
@@ -193,27 +217,22 @@ impl AutomationEngine {
                 }
                 st.last_mic_muted = Some(curr_mic);
             }
-        } else {
-            st.mic_poll_countdown -= 1;
-        }
 
-        // Spectrum RGB brightness/profile OSD: only probe HID on startup or hw-event (0 idle HID traffic).
-        if (reason == "hw-event" || reason == "startup")
-            && let Some((br, prof)) = (self.cb.read_rgb_state)()
-        {
-            if let Some((prev_br, prev_prof)) = st.last_rgb_state {
-                if prev_br != br {
-                    let msg = if br == 0 {
-                        "Keyboard Backlight Off".to_owned()
-                    } else {
-                        format!("Keyboard Brightness {br}")
-                    };
-                    (self.cb.notify)(OsdKind::Keyboard, &msg, settings);
-                } else if prev_prof != prof {
-                    (self.cb.notify)(OsdKind::Keyboard, &format!("Keyboard Profile {prof}"), settings);
+            if let Some((br, prof)) = (self.cb.read_rgb_state)() {
+                if let Some((prev_br, prev_prof)) = st.last_rgb_state {
+                    if prev_br != br {
+                        let msg = if br == 0 {
+                            "Keyboard Backlight Off".to_owned()
+                        } else {
+                            format!("Keyboard Brightness {br}")
+                        };
+                        (self.cb.notify)(OsdKind::Keyboard, &msg, settings);
+                    } else if prev_prof != prof {
+                        (self.cb.notify)(OsdKind::Keyboard, &format!("Keyboard Profile {prof}"), settings);
+                    }
                 }
+                st.last_rgb_state = Some((br, prof));
             }
-            st.last_rgb_state = Some((br, prof));
         }
     }
 
@@ -306,76 +325,87 @@ impl AutomationEngine {
                     };
                     let mut parts = Vec::new();
                     if let Some(ref pm) = rule.power_mode {
-                        if let Some(ref mut s) = snap {
-                            s.power_mode = Some(cur_mode.to_owned());
-                        }
+                        let prev = snap.is_some().then(|| cur_mode.to_owned());
                         let (ok, msg) = (self.cb.apply_power)(pm, settings.sync_quiet_power_saver);
                         if ok {
                             st.last_mode = Some(pm.clone());
+                            if let Some(ref mut s) = snap {
+                                s.power_mode = prev;
+                            }
                         }
                         parts.push(format!("power={pm}:{}", if ok { "OK" } else { &msg }));
                     }
                     if let Some(hz) = rule.refresh_rate_hz {
-                        if let Some(ref mut s) = snap {
-                            s.refresh_rate_hz = (self.cb.read_current_hz)();
-                        }
+                        let prev = snap.is_some().then(|| (self.cb.read_current_hz)()).flatten();
                         let (ok, msg) = (self.cb.apply_hz)(hz);
+                        if ok && let Some(ref mut s) = snap {
+                            s.refresh_rate_hz = prev;
+                        }
                         parts.push(format!("hz={hz}:{}", if ok { "OK" } else { &msg }));
                     }
                     if let Some(br) = rule.brightness_pct {
-                        if let Some(ref mut s) = snap {
-                            s.brightness_pct = read_brightness_percent(&self.paths);
-                        }
+                        let prev = snap.is_some().then(|| read_brightness_percent(&self.paths)).flatten();
                         let (ok, msg) = (self.cb.apply_brightness)(br);
+                        if ok && let Some(ref mut s) = snap {
+                            s.brightness_pct = prev;
+                        }
                         parts.push(format!("bright={br}%:{}", if ok { "OK" } else { &msg }));
                     }
                     if let Some(rgb) = rule.rgb_brightness {
-                        if let Some(ref mut s) = snap {
-                            s.rgb_brightness = (self.cb.read_rgb_state)().map(|(b, _)| b);
-                        }
+                        let prev = snap.is_some().then(|| (self.cb.read_rgb_state)().map(|(b, _)| b)).flatten();
                         let (ok, msg) = (self.cb.apply_rgb_brightness)(rgb);
+                        if ok && let Some(ref mut s) = snap {
+                            s.rgb_brightness = prev;
+                        }
                         parts.push(format!("rgb={rgb}:{}", if ok { "OK" } else { &msg }));
                     }
                     if let Some(prof) = rule.rgb_profile {
-                        if let Some(ref mut s) = snap {
-                            s.rgb_profile = (self.cb.read_rgb_state)().map(|(_, p)| p);
-                        }
+                        let prev = snap.is_some().then(|| (self.cb.read_rgb_state)().map(|(_, p)| p)).flatten();
                         let (ok, msg) = (self.cb.apply_rgb_profile)(prof);
+                        if ok && let Some(ref mut s) = snap {
+                            s.rgb_profile = prev;
+                        }
                         parts.push(format!("rgb_prof={prof}:{}", if ok { "OK" } else { &msg }));
                     }
                     if let Some(ref bm) = rule.battery_mode {
-                        if let Some(ref mut s) = snap {
-                            s.battery_mode = Some(read_battery(&self.paths).mode().to_owned());
-                        }
+                        let prev = snap.is_some().then(|| read_battery(&self.paths).mode().to_owned());
                         let (ok, msg) = (self.cb.apply_battery_mode)(bm);
+                        if ok && let Some(ref mut s) = snap {
+                            s.battery_mode = prev;
+                        }
                         parts.push(format!("bat={bm}:{}", if ok { "OK" } else { &msg }));
                     }
                     if let Some(mf) = rule.max_fan {
-                        if let Some(ref mut s) = snap {
-                            s.max_fan = read_fan_fullspeed(&self.paths);
-                        }
+                        let prev = snap.is_some().then(|| read_fan_fullspeed(&self.paths)).flatten();
                         let (ok, msg) = (self.cb.apply_max_fan)(mf);
+                        if ok && let Some(ref mut s) = snap {
+                            s.max_fan = prev;
+                        }
                         parts.push(format!("max_fan={mf}:{}", if ok { "OK" } else { &msg }));
                     }
                     if let Some(mm) = rule.mic_muted {
-                        if let Some(ref mut s) = snap {
-                            s.mic_muted = (self.cb.read_mic_muted)();
-                        }
+                        let prev = snap.is_some().then(|| (self.cb.read_mic_muted)()).flatten();
                         let (ok, msg) = (self.cb.apply_mic_muted)(mm);
                         if ok {
                             st.last_mic_muted = Some(mm);
+                            if let Some(ref mut s) = snap {
+                                s.mic_muted = prev;
+                            }
                         }
                         parts.push(format!("mic_mute={mm}:{}", if ok { "OK" } else { &msg }));
                     }
                     if let Some(sm) = rule.speaker_muted {
-                        if let Some(ref mut s) = snap {
-                            s.speaker_muted = (self.cb.read_speaker_muted)();
-                        }
+                        let prev = snap.is_some().then(|| (self.cb.read_speaker_muted)()).flatten();
                         let (ok, msg) = (self.cb.apply_speaker_muted)(sm);
+                        if ok && let Some(ref mut s) = snap {
+                            s.speaker_muted = prev;
+                        }
                         parts.push(format!("spk_mute={sm}:{}", if ok { "OK" } else { &msg }));
                     }
                     if !parts.is_empty() {
-                        if let Some(s) = snap {
+                        if let Some(s) = snap
+                            && !s.is_empty()
+                        {
                             st.rule_snapshots.insert(key.clone(), s);
                         }
                         if settings.notify_power_mode {
@@ -462,7 +492,7 @@ impl AutomationEngine {
 
         if !settings.automation_enabled {
             self.handle_mode_observation(&mut st, &cur_mode, &settings, false);
-            self.observe_toggles(&mut st, &settings, reason);
+            self.observe_toggles(&mut st, &settings, reason, force || ac_changed);
             return actions;
         }
 
@@ -481,7 +511,7 @@ impl AutomationEngine {
                 ));
             }
             self.handle_mode_observation(&mut st, &cur_mode, &settings, false);
-            self.observe_toggles(&mut st, &settings, reason);
+            self.observe_toggles(&mut st, &settings, reason, false);
             self.evaluate_custom_rules(&mut st, &settings, ac_online, &cur_mode, &mut actions);
             return actions;
         }
@@ -552,7 +582,7 @@ impl AutomationEngine {
             self.handle_mode_observation(&mut st, &cur_mode, &settings, force);
         }
 
-        self.observe_toggles(&mut st, &settings, reason);
+        self.observe_toggles(&mut st, &settings, reason, true);
         let effective_mode = st.last_mode.clone().unwrap_or(cur_mode);
         self.evaluate_custom_rules(&mut st, &settings, ac_online, &effective_mode, &mut actions);
         actions
@@ -684,5 +714,108 @@ mod tests {
         assert!(in_time_window(530, 2200, 600));
         assert!(!in_time_window(1200, 2200, 600));
         assert!(in_time_window(1030, 900, 1700));
+    }
+
+    #[test]
+    fn failed_rule_actions_are_not_reverted_and_idle_polls_skip_mic_and_rgb_probes() {
+        let dir = tempdir().expect("tempdir");
+        let p = SysfsPaths::new(dir.path());
+        fs::create_dir_all(p.power_supply().join("ACAD")).expect("mkdir");
+        fs::write(p.power_supply().join("ACAD/type"), "Mains\n").expect("w");
+        fs::write(p.power_supply().join("ACAD/online"), "1\n").expect("w");
+        fs::create_dir_all(p.platform_profile().parent().expect("p")).expect("mkdir");
+        fs::write(p.platform_profile(), "balanced\n").expect("w");
+        fs::create_dir_all(p.proc().join("9001")).expect("mkdir");
+        fs::write(p.proc().join("9001/comm"), "blender\n").expect("w");
+        fs::create_dir_all(p.backlight().join("nvidia_wmi_ec_backlight")).expect("mkdir");
+        fs::write(p.backlight().join("nvidia_wmi_ec_backlight/brightness"), "400\n").expect("w");
+        fs::write(p.backlight().join("nvidia_wmi_ec_backlight/max_brightness"), "800\n").expect("w");
+
+        let power_calls = Arc::new(AtomicU32::new(0));
+        let bright_calls = Arc::new(AtomicU32::new(0));
+        let mic_probes = Arc::new(AtomicU32::new(0));
+        let rgb_probes = Arc::new(AtomicU32::new(0));
+
+        let settings = Settings {
+            persist_refresh_rate: false,
+            rules: vec![AutomationRule {
+                name: "Render".to_owned(),
+                enabled: true,
+                trigger: RuleTrigger::ProcessRunning("blender".to_owned()),
+                power_mode: Some("performance".to_owned()),
+                brightness_pct: Some(85),
+                revert_on_exit: true,
+                ..AutomationRule::default()
+            }],
+            ..Settings::default()
+        };
+
+        let pc = Arc::clone(&power_calls);
+        let bc = Arc::clone(&bright_calls);
+        let mp = Arc::clone(&mic_probes);
+        let rp = Arc::clone(&rgb_probes);
+        let engine = AutomationEngine::new(
+            p.clone(),
+            AutomationCallbacks {
+                load_settings: Box::new(move || settings.clone()),
+                apply_hz: Box::new(|_| (true, "ok".to_owned())),
+                // Power fails on enter -> must NOT be reverted on exit!
+                apply_power: Box::new(move |_, _| {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    (false, "helper busy".to_owned())
+                }),
+                sync_quiet: Box::new(|_, _| {}),
+                // Brightness succeeds on enter -> MUST be reverted on exit.
+                apply_brightness: Box::new(move |_| {
+                    bc.fetch_add(1, Ordering::SeqCst);
+                    (true, "ok".to_owned())
+                }),
+                apply_rgb_brightness: Box::new(|_| (true, "ok".to_owned())),
+                apply_rgb_profile: Box::new(|_| (true, "ok".to_owned())),
+                apply_battery_mode: Box::new(|_| (true, "ok".to_owned())),
+                apply_max_fan: Box::new(|_| (true, "ok".to_owned())),
+                apply_mic_muted: Box::new(|_| (true, "ok".to_owned())),
+                apply_speaker_muted: Box::new(|_| (true, "ok".to_owned())),
+                read_wifi_ssid: Box::new(|| None),
+                read_mic_muted: Box::new(move || {
+                    mp.fetch_add(1, Ordering::SeqCst);
+                    Some(false)
+                }),
+                read_speaker_muted: Box::new(|| None),
+                read_rgb_state: Box::new(move || {
+                    rp.fetch_add(1, Ordering::SeqCst);
+                    Some((5, 1))
+                }),
+                read_current_hz: Box::new(|| Some(144)),
+                now_hhmm: Box::new(|| 1200),
+                notify: Box::new(|_, _, _| {}),
+            },
+            Duration::from_millis(600),
+        );
+
+        engine.apply_current_state("startup", true);
+        assert_eq!(power_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(bright_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mic_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(rgb_probes.load(Ordering::SeqCst), 1);
+
+        // Idle polls & non-hotkey hw-events must NOT probe mic or RGB HID.
+        for _ in 0..8 {
+            engine.apply_current_state("ac-poll", false);
+        }
+        engine.apply_current_state("hw-event", false);
+        assert_eq!(mic_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(rgb_probes.load(Ordering::SeqCst), 1);
+
+        // Hotkey wakes probe both immediately.
+        engine.apply_current_state("hotkey", false);
+        assert_eq!(mic_probes.load(Ordering::SeqCst), 2);
+        assert_eq!(rgb_probes.load(Ordering::SeqCst), 2);
+
+        // Rule exits: brightness reverts (call 2), failed power action does NOT revert (stays 1).
+        fs::remove_dir_all(p.proc().join("9001")).expect("rm proc");
+        engine.apply_current_state("ac-poll", false);
+        assert_eq!(bright_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(power_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -211,7 +211,6 @@ impl BatteryInfo {
     }
 }
 
-static AC_ONLINE_PATHS_CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
 static NVIDIA_PCI_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
 static NVIDIA_RTD3_CACHE: OnceLock<String> = OnceLock::new();
 
@@ -219,12 +218,8 @@ fn is_external_power_type(supply_type: &str) -> bool {
     supply_type == "Mains" || supply_type.starts_with("USB")
 }
 
-/// Fast external power check covering both slim-tip AC (`Mains`) and USB-C PD (`USB*`) supplies.
+/// Fast external power check covering both slim-tip AC (`Mains`) and dynamically hotplugged USB-C PD (`USB*`) supplies.
 pub fn read_ac_online(paths: &SysfsPaths) -> bool {
-    if paths.root == Path::new("/") {
-        let cached = AC_ONLINE_PATHS_CACHE.get_or_init(|| find_ac_online_paths(paths));
-        return cached.iter().any(|p| read_int(p) == Some(1));
-    }
     find_ac_online_paths(paths)
         .iter()
         .any(|p| read_int(p) == Some(1))
@@ -809,6 +804,7 @@ pub struct GpuOcInfo {
     pub supported: bool,
     pub enabled: bool,
     pub ac_fit: bool,
+    pub offsets_live: bool,
     pub core_offset_mhz: i32,
     pub mem_offset_mhz: i32,
 }
@@ -973,15 +969,20 @@ pub fn read_gpu_oc_info(paths: &SysfsPaths) -> GpuOcInfo {
         .and_then(|d| read_text(&d.join("power/runtime_status")))
         .as_deref()
         == Some("suspended");
-    let (core_offset_mhz, mem_offset_mhz) = if supported && !dgpu_sleeping && paths.root == Path::new("/") {
-        nvml_get_clock_offsets().unwrap_or((0, 0))
+    let live_offsets = if supported && !dgpu_sleeping && paths.root == Path::new("/") {
+        nvml_get_clock_offsets()
     } else {
-        (0, 0)
+        None
+    };
+    let (offsets_live, core_offset_mhz, mem_offset_mhz) = match live_offsets {
+        Some((c, m)) => (true, c, m),
+        None => (false, 0, 0),
     };
     GpuOcInfo {
         supported,
         enabled,
         ac_fit,
+        offsets_live,
         core_offset_mhz,
         mem_offset_mhz,
     }

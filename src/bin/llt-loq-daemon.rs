@@ -50,6 +50,7 @@ fn create_signal_pipe() -> Option<(libc::c_int, libc::c_int)> {
 enum WakeReason {
     Stop,
     HardwareEvent,
+    HotkeyEvent,
     Timeout,
 }
 
@@ -326,6 +327,7 @@ impl KernelEventWatcher {
             }
 
             let mut hw_event = false;
+            let mut hotkey_event = false;
             for pfd in &pollfds[sysfs_start..] {
                 if (pfd.revents & (libc::POLLPRI | libc::POLLERR)) != 0 {
                     acknowledge_sysfs_fd(pfd.fd);
@@ -346,7 +348,7 @@ impl KernelEventWatcher {
             {
                 // Brief 25ms settle so EC/PipeWire registers hotkey toggle before we read sysfs.
                 thread::sleep(Duration::from_millis(25));
-                hw_event = true;
+                hotkey_event = true;
             }
 
             if let Some(idx) = nl_idx
@@ -373,6 +375,9 @@ impl KernelEventWatcher {
                 }
             }
 
+            if hotkey_event {
+                return WakeReason::HotkeyEvent;
+            }
             if hw_event {
                 return WakeReason::HardwareEvent;
             }
@@ -572,6 +577,7 @@ fn main() {
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let reason = match hw_watcher.wait(pipe_read_fd, Duration::from_secs(2)) {
             WakeReason::Stop => break,
+            WakeReason::HotkeyEvent => "hotkey",
             WakeReason::HardwareEvent => "hw-event",
             WakeReason::Timeout => "ac-poll",
         };

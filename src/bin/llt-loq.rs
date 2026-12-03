@@ -775,9 +775,12 @@ impl LltApp {
         self.fan_max_rpm = read_fan_max_rpm(&self.paths);
         self.max_fan = read_fan_fullspeed(&self.paths);
         self.gpu_oc = read_gpu_oc_info(&self.paths);
-        if self.gpu_oc.enabled {
+        if self.gpu_oc.enabled && self.gpu_oc.offsets_live {
             self.gpu_oc_core_mhz = self.gpu_oc.core_offset_mhz.clamp(GPU_OC_CORE_MIN, GPU_OC_CORE_MAX);
             self.gpu_oc_mem_mhz = self.gpu_oc.mem_offset_mhz.clamp(GPU_OC_MEM_MIN, GPU_OC_MEM_MAX);
+        } else {
+            self.gpu_oc_core_mhz = self.settings.gpu_oc_core_mhz.clamp(GPU_OC_CORE_MIN, GPU_OC_CORE_MAX);
+            self.gpu_oc_mem_mhz = self.settings.gpu_oc_mem_mhz.clamp(GPU_OC_MEM_MIN, GPU_OC_MEM_MAX);
         }
     }
 
@@ -1127,7 +1130,7 @@ impl LltApp {
                         .map(|(idx, m)| (idx, power_mode_label(m), Some(power_mode_color(m))))
                         .collect();
                     let cur_idx = pm_choices.iter().position(|m| *m == self.power_mode).unwrap_or(0);
-                    if let Some(sel) = segmented_bar(ui, &opts, cur_idx)
+                    if let Some(sel) = segmented_bar(ui, "dash_pm", &opts, cur_idx)
                         && let Some(chosen) = pm_choices.get(sel)
                     {
                         next_pm = Some(chosen.clone());
@@ -1174,7 +1177,7 @@ impl LltApp {
                     "Conservation caps charge at 80%",
                     220.0,
                     |ui| {
-                        if let Some(sel) = segmented_bar(ui, &bat_opts, cur_bat_mode) {
+                        if let Some(sel) = segmented_bar(ui, "dash_bat", &bat_opts, cur_bat_mode) {
                             next_bat = Some(sel);
                         }
                     },
@@ -1422,7 +1425,7 @@ impl LltApp {
                             .zip(labels.iter())
                             .map(|(&hz, s)| (hz, s.as_str(), None))
                             .collect();
-                        if let Some(sel) = segmented_bar(ui, &opts, cur_hz) {
+                        if let Some(sel) = segmented_bar(ui, "dash_hz", &opts, cur_hz) {
                             next_hz = Some(sel);
                         }
                     } else {
@@ -1602,7 +1605,7 @@ impl LltApp {
                         ("normal", "Normal", None),
                         ("rapid", "Rapid Charge", None),
                     ];
-                    if let Some(sel) = segmented_bar(ui, &bat_opts, cur_bat_mode) {
+                    if let Some(sel) = segmented_bar(ui, "bat_mode", &bat_opts, cur_bat_mode) {
                         next_bat = Some(sel);
                     }
                 });
@@ -2319,7 +2322,7 @@ impl LltApp {
                         (5, "5", None),
                         (6, "6", None),
                     ];
-                    if let Some(sel) = segmented_bar(ui, &prof_opts, cur_prof) {
+                    if let Some(sel) = segmented_bar(ui, "kb_prof", &prof_opts, cur_prof) {
                         next_profile = Some(sel);
                     }
                 },
@@ -2902,12 +2905,14 @@ impl LltApp {
                 ui.horizontal(|ui| {
                     ui.label(text_muted("Lenovo BIOS gpu_oc + NVIDIA NVML clock offsets (clamped to hardware limits).", 11.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.gpu_oc.enabled {
+                        if self.gpu_oc.enabled && self.gpu_oc.offsets_live {
                             status_indicator(
                                 ui,
                                 COLOR_WARN,
                                 &format!("Active ({:+} / {:+} MHz)", self.gpu_oc.core_offset_mhz, self.gpu_oc.mem_offset_mhz),
                             );
+                        } else if self.gpu_oc.enabled {
+                            status_indicator(ui, COLOR_WARN, "Enabled (dGPU sleeping)");
                         } else {
                             status_indicator(ui, TEXT_MUTED, "Stock Clocks");
                         }

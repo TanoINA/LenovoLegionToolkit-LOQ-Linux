@@ -18,7 +18,7 @@ use llt_loq::keyboard_rgb::{
 use llt_loq::osd::{OsdKind, OsdNotification, trigger_osd};
 
 fn parse_power_alias(raw: &str) -> Option<&'static str> {
-    match raw {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "quiet" | "low-power" => Some("low-power"),
         "balance" | "balanced" => Some("balanced"),
         "performance" => Some("performance"),
@@ -99,12 +99,16 @@ fn cmd_status() -> ExitCode {
     }
     let oc = read_gpu_oc_info(&paths);
     if oc.supported {
-        println!(
-            "GPU OC      : {} (Core {:+} MHz, VRAM {:+} MHz)",
-            if oc.enabled { "Enabled" } else { "Disabled" },
-            oc.core_offset_mhz,
-            oc.mem_offset_mhz,
-        );
+        if oc.enabled && !oc.offsets_live {
+            println!("GPU OC      : Enabled (dGPU sleeping)");
+        } else {
+            println!(
+                "GPU OC      : {} (Core {:+} MHz, VRAM {:+} MHz)",
+                if oc.enabled { "Enabled" } else { "Disabled" },
+                oc.core_offset_mhz,
+                oc.mem_offset_mhz,
+            );
+        }
     }
     ExitCode::SUCCESS
 }
@@ -224,7 +228,16 @@ fn main() -> ExitCode {
             _ => return usage(),
         },
         "gpu-oc" => match args.get(1).map(String::as_str) {
-            Some("off") => set_gpu_oc(false, 0, 0),
+            Some("off") => {
+                let res = set_gpu_oc(false, 0, 0);
+                if res.0 {
+                    let mut s = Settings::load(None);
+                    s.gpu_oc_core_mhz = 0;
+                    s.gpu_oc_mem_mhz = 0;
+                    let _ = s.save(None);
+                }
+                res
+            }
             Some("on") => {
                 let core = match args.get(2) {
                     Some(s) => match s.parse::<i32>() {
@@ -240,7 +253,14 @@ fn main() -> ExitCode {
                     },
                     None => 0,
                 };
-                set_gpu_oc(true, core, mem)
+                let res = set_gpu_oc(true, core, mem);
+                if res.0 {
+                    let mut s = Settings::load(None);
+                    s.gpu_oc_core_mhz = core;
+                    s.gpu_oc_mem_mhz = mem;
+                    let _ = s.save(None);
+                }
+                res
             }
             _ => return usage(),
         },
@@ -305,6 +325,8 @@ mod tests {
     #[test]
     fn parses_power_aliases_and_hex_rgb() {
         assert_eq!(parse_power_alias("quiet"), Some("low-power"));
+        assert_eq!(parse_power_alias("Quiet"), Some("low-power"));
+        assert_eq!(parse_power_alias(" PERFORMANCE "), Some("performance"));
         assert_eq!(parse_power_alias("extreme"), Some("max-power"));
         assert_eq!(parse_power_alias("invalid"), None);
         assert_eq!(parse_hex_rgb("#4CC2FF"), Some([76, 194, 255]));
