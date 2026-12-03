@@ -43,9 +43,13 @@ use llt_loq::keyboard_rgb::{
 };
 use llt_loq::osd::{OsdKind, OsdNotification, trigger_osd};
 use llt_loq::ui_widgets::{
-    BG_SIDEBAR, BG_WINDOW, BORDER_CARD, TEXT_MUTED, apply_fluent_theme, card_frame, control_card,
-    kv_row_card, meter_row, nav_button, primary_button, rgb_24zone_canvas, sensor_card_frame,
-    status_dot, toggle_switch,
+    ACCENT, BG_CARD, BG_INPUT, BG_SIDEBAR, BG_WINDOW, BORDER_CARD, COLOR_DANGER, COLOR_ORANGE,
+    COLOR_PURPLE, COLOR_SUCCESS, COLOR_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    apply_fluent_theme, battery_color, card_frame, control_card_tinted,
+    danger_button, fan_curve_chart, icon_badge, meter_row_colored, metric_tile_card, nav_button,
+    pill_badge, power_mode_color, primary_button, progress_bar, rgb_24zone_canvas, section_header,
+    segmented_pills, sensor_card_frame, text_mono, text_muted, text_semibold, thermal_color,
+    toggle_switch, with_alpha,
 };
 
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
@@ -78,6 +82,28 @@ impl Page {
             "custom" => Some(Self::Custom),
             "about" => Some(Self::About),
             _ => None,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Battery => "Battery",
+            Self::Actions => "Actions & Automation",
+            Self::Keyboard => "Keyboard Backlight",
+            Self::Custom => "Custom Mode",
+            Self::About => "About",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Live hardware telemetry, power profiles, and device controls",
+            Self::Battery => "Charge profile, live power draw, capacity, and battery health",
+            Self::Actions => "One-click presets, AC/battery rules, and Wayland OSD settings",
+            Self::Keyboard => "24-zone Spectrum RGB studio, hardware profiles, and effect layers",
+            Self::Custom => "BIOS power limits, 10-point EC fan curve, and GPU clock offsets",
+            Self::About => "Hardware diagnostics, kernel driver info, and toolkit version",
         }
     }
 }
@@ -900,171 +926,304 @@ impl LltApp {
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // 4-column symmetrical monitoring strip with matched card height & width
-        ui.spacing_mut().item_spacing.x = 10.0;
+        // 1. Hero 4-column telemetry strip (tabular monospace KPIs + semantic thermal bars)
+        ui.spacing_mut().item_spacing.x = 12.0;
         ui.columns(4, |cols| {
             // Card 1: CPU
-            let cw0 = (cols[0].available_width() - 28.0).max(160.0);
+            let cw0 = (cols[0].available_width() - 32.0).max(160.0);
             sensor_card_frame().show(&mut cols[0], |ui| {
                 ui.set_width(cw0);
-                ui.set_min_height(184.0);
+                ui.set_min_height(178.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("CPU").size(13.0).strong());
+                    icon_badge(ui, "chip", ACCENT, 26.0);
+                    ui.label(text_semibold("CPU", 13.5, TEXT_PRIMARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(&self.metrics.cpu_model).size(10.5).color(TEXT_MUTED));
+                        let short_cpu = self
+                            .metrics
+                            .cpu_model
+                            .replace("13th Gen Intel(R) Core(TM) ", "")
+                            .replace("Intel(R) Core(TM) ", "");
+                        ui.label(text_muted(short_cpu, 10.5));
+                    });
+                });
+                ui.add_space(6.0);
+                let cpu_t = self.metrics.cpu_temp_c;
+                let cpu_col = cpu_t.map_or(TEXT_MUTED, thermal_color);
+                let temp_hero = cpu_t.map_or_else(|| "—".to_owned(), |v| format!("{v:.0}°C"));
+                let util_pct = self.metrics.cpu_util_percent.unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.label(text_mono(&temp_hero, 24.0, cpu_col));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(text_mono(format!("{util_pct}% load"), 11.5, TEXT_SECONDARY));
                     });
                 });
                 ui.add_space(4.0);
-                let util = self.metrics.cpu_util_percent.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
-                meter_row(ui, "Utilization", &util, Some(f32::from(self.metrics.cpu_util_percent.unwrap_or(0)) / 100.0));
+                progress_bar(ui, (cpu_t.unwrap_or(0.0) / 100.0) as f32, cpu_col, 5.0);
+                ui.add_space(8.0);
                 let clk = self.metrics.cpu_clock_ghz.map_or_else(|| "—".to_owned(), |v| format!("{v:.2} GHz"));
-                meter_row(ui, "Core Clock", &clk, Some((self.metrics.cpu_clock_ghz.unwrap_or(0.0) / 5.0) as f32));
+                meter_row_colored(ui, "Core Clock", &clk, Some((self.metrics.cpu_clock_ghz.unwrap_or(0.0) / 5.0) as f32), ACCENT);
                 let fan = self.metrics.fan1_rpm.map_or_else(|| "—".to_owned(), |v| format!("{v} RPM"));
-                meter_row(ui, "Fan", &fan, Some((self.metrics.fan1_rpm.unwrap_or(0) as f32) / 5500.0));
-                let temp = self.metrics.cpu_temp_c.map_or_else(|| "—".to_owned(), |v| format!("{v:.0}°C"));
-                meter_row(ui, "Temperature", &temp, Some((self.metrics.cpu_temp_c.unwrap_or(0.0) / 100.0) as f32));
+                meter_row_colored(ui, "CPU Fan", &fan, Some((self.metrics.fan1_rpm.unwrap_or(0) as f32) / 5500.0), ACCENT);
+                let util_s = self.metrics.cpu_util_percent.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
+                meter_row_colored(ui, "Utilization", &util_s, Some(f32::from(util_pct) / 100.0), ACCENT);
             });
 
             // Card 2: GPU
-            let cw1 = (cols[1].available_width() - 28.0).max(160.0);
+            let cw1 = (cols[1].available_width() - 32.0).max(160.0);
             sensor_card_frame().show(&mut cols[1], |ui| {
                 ui.set_width(cw1);
-                ui.set_min_height(184.0);
-                let short_gpu = self.gpu.name.replace("GeForce ", "").replace(" Laptop GPU", "");
+                ui.set_min_height(178.0);
+                let short_gpu = self.gpu.name.replace("NVIDIA ", "").replace("GeForce ", "").replace(" Laptop GPU", "");
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("GPU").size(13.0).strong());
+                    icon_badge(ui, "gpu", COLOR_PURPLE, 26.0);
+                    ui.label(text_semibold("GPU", 13.5, TEXT_PRIMARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(short_gpu).size(10.5).color(TEXT_MUTED));
+                        ui.label(text_muted(short_gpu, 10.5));
+                    });
+                });
+                ui.add_space(6.0);
+                let (hero_txt, hero_col, sub_pill, bar_frac, bar_col, util_s, util_f, vram_s, vram_f) =
+                    match self.gpu.state {
+                        GpuState::Active => {
+                            let u = self.gpu.util_percent.unwrap_or(0);
+                            let t = self.gpu.temp_c.unwrap_or(0);
+                            let tcol = thermal_color(f64::from(t));
+                            let pow = self.gpu.power_w.map_or_else(|| "—".to_owned(), |w| format!("{w:.1}W"));
+                            let (vs, vf) = match (self.gpu.vram_used_mb, self.gpu.vram_total_mb) {
+                                (Some(used), Some(tot)) if tot > 0 => (
+                                    format!("{:.1}/{:.0} GB", f64::from(used) / 1024.0, f64::from(tot) / 1024.0),
+                                    used as f32 / tot as f32,
+                                ),
+                                _ => ("—".to_owned(), 0.0),
+                            };
+                            let c = self.gpu.clock_mhz.unwrap_or(0);
+                            (
+                                format!("{t}°C"),
+                                tcol,
+                                format!("{} • {c} MHz • {pow}", self.gpu.pstate),
+                                t as f32 / 100.0,
+                                tcol,
+                                format!("{u}%"),
+                                u as f32 / 100.0,
+                                vs,
+                                vf,
+                            )
+                        }
+                        GpuState::Sleeping => (
+                            "D3cold".to_owned(),
+                            COLOR_SUCCESS,
+                            "0.0W • Off".to_owned(),
+                            0.0,
+                            COLOR_SUCCESS,
+                            "0%".to_owned(),
+                            0.0,
+                            "—".to_owned(),
+                            0.0,
+                        ),
+                        GpuState::Unavailable => (
+                            "—".to_owned(),
+                            TEXT_MUTED,
+                            "Unavailable".to_owned(),
+                            0.0,
+                            TEXT_MUTED,
+                            "—".to_owned(),
+                            0.0,
+                            "—".to_owned(),
+                            0.0,
+                        ),
+                    };
+                ui.horizontal(|ui| {
+                    ui.label(text_mono(&hero_txt, 24.0, hero_col));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(text_mono(&sub_pill, 10.5, TEXT_SECONDARY));
                     });
                 });
                 ui.add_space(4.0);
-                let (util_s, util_f, vram_s, vram_f, clk_s, clk_f, temp_s, temp_f, pow_s) = match self.gpu.state {
-                    GpuState::Active => {
-                        let u = self.gpu.util_percent.unwrap_or(0);
-                        let (vs, vf) = match (self.gpu.vram_used_mb, self.gpu.vram_total_mb) {
-                            (Some(used), Some(tot)) if tot > 0 => (
-                                format!("{:.1}/{:.0} GB", f64::from(used) / 1024.0, f64::from(tot) / 1024.0),
-                                used as f32 / tot as f32,
-                            ),
-                            _ => ("—".to_owned(), 0.0),
-                        };
-                        let c = self.gpu.clock_mhz.unwrap_or(0);
-                        let cmax = self.gpu.max_clock_mhz.unwrap_or(3000).max(1);
-                        let t = self.gpu.temp_c.unwrap_or(0);
-                        let p = self.gpu.power_w.map_or_else(|| "—".to_owned(), |w| format!("{w:.1} W"));
-                        (format!("{u}%"), u as f32 / 100.0, vs, vf, format!("{c} MHz"), c as f32 / cmax as f32, format!("{t}°C"), t as f32 / 100.0, p)
-                    }
-                    GpuState::Sleeping => ("—".into(), 0.0, "—".into(), 0.0, "—".into(), 0.0, "—".into(), 0.0, "0 W".into()),
-                    GpuState::Unavailable => ("—".into(), 0.0, "—".into(), 0.0, "—".into(), 0.0, "—".into(), 0.0, "—".into()),
-                };
-                meter_row(ui, "Utilization", &util_s, Some(util_f));
-                meter_row(ui, "VRAM", &vram_s, Some(vram_f));
-                meter_row(ui, "Core Clock", &clk_s, Some(clk_f));
+                progress_bar(ui, bar_frac, bar_col, 5.0);
+                ui.add_space(8.0);
+                meter_row_colored(ui, "Utilization", &util_s, Some(util_f), COLOR_PURPLE);
+                meter_row_colored(ui, "VRAM", &vram_s, Some(vram_f), COLOR_PURPLE);
                 let gfan = self.metrics.fan2_rpm.map_or_else(|| "—".to_owned(), |v| format!("{v} RPM"));
-                meter_row(ui, "Fan", &gfan, Some((self.metrics.fan2_rpm.unwrap_or(0) as f32) / 5500.0));
-                meter_row(ui, "Core Temp", &temp_s, Some(temp_f));
-                meter_row(ui, "Power", &pow_s, None);
+                meter_row_colored(ui, "GPU Fan", &gfan, Some((self.metrics.fan2_rpm.unwrap_or(0) as f32) / 5500.0), COLOR_PURPLE);
             });
 
-            // Card 3: Motherboard + Battery
-            let cw2 = (cols[2].available_width() - 28.0).max(160.0);
+            // Card 3: Power & Battery
+            let cw2 = (cols[2].available_width() - 32.0).max(160.0);
+            let bat_pct = self.battery.percent.unwrap_or(0);
+            let bat_col = battery_color(bat_pct, self.battery.ac_online);
             sensor_card_frame().show(&mut cols[2], |ui| {
                 ui.set_width(cw2);
-                ui.set_min_height(184.0);
-                ui.label(RichText::new("Motherboard").size(13.0).strong());
-                let pch = self.metrics.pch_temp_c.map_or_else(|| "—".to_owned(), |v| format!("{v:.0}°C"));
-                meter_row(ui, "PCH Temp", &pch, Some((self.metrics.pch_temp_c.unwrap_or(0.0) / 100.0) as f32));
-                ui.add_space(6.0);
-                ui.label(RichText::new("Battery").size(13.0).strong());
-                let st = if self.battery.ac_online { "AC Connected" } else { "On Battery" };
-                meter_row(ui, "State", st, None);
-                let lvl = self.battery.percent.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
-                meter_row(ui, "Level", &lvl, Some((self.battery.percent.unwrap_or(0) as f32) / 100.0));
-            });
-
-            // Card 4: RAM + Disk
-            let cw3 = (cols[3].available_width() - 28.0).max(160.0);
-            sensor_card_frame().show(&mut cols[3], |ui| {
-                ui.set_width(cw3);
-                ui.set_min_height(184.0);
-                ui.label(RichText::new("RAM").size(13.0).strong());
-                let (ram_s, ram_f) = match (self.metrics.ram_used_gb, self.metrics.ram_total_gb) {
-                    (Some(u), Some(t)) if t > 0.0 => (format!("{u:.1}/{t:.1} GB"), (u / t) as f32),
-                    _ => ("—".to_owned(), 0.0),
-                };
-                meter_row(ui, "Utilization", &ram_s, Some(ram_f));
-                let rt = self.metrics.ram_temp_c.map_or_else(|| "—".to_owned(), |v| format!("{v:.0}°C"));
-                meter_row(ui, "Temperature", &rt, Some((self.metrics.ram_temp_c.unwrap_or(0.0) / 100.0) as f32));
-                ui.add_space(6.0);
-                ui.label(RichText::new("Disk").size(13.0).strong());
-                let d1 = self.metrics.disk_temps_c.first().copied();
-                let d2 = self.metrics.disk_temps_c.get(1).copied();
-                meter_row(ui, "Disk 1 Temp", &d1.map_or_else(|| "—".into(), |v| format!("{v:.0}°C")), Some((d1.unwrap_or(0.0) / 100.0) as f32));
-                meter_row(ui, "Disk 2 Temp", &d2.map_or_else(|| "—".into(), |v| format!("{v:.0}°C")), Some((d2.unwrap_or(0.0) / 100.0) as f32));
-            });
-        });
-
-        ui.add_space(10.0);
-        let avail_hz = self.available_hz();
-
-        // 2-column hardware control grid with clean 12px gutter
-        ui.spacing_mut().item_spacing.x = 12.0;
-        ui.columns(2, |cols| {
-            cols[0].spacing_mut().item_spacing.y = 7.0;
-            cols[1].spacing_mut().item_spacing.y = 7.0;
-
-            // Left Column: Power + Input & Privacy
-            cols[0].label(RichText::new("Power").size(17.0).strong());
-
-            let mut next_pm: Option<String> = None;
-            let mut open_custom = false;
-            let pm_choices = self.power_choices.clone();
-            control_card(&mut cols[0], Some("gauge"), "Power Mode", "Change performance mode (also synced with Fn+Q).", 205.0, |ui| {
-                egui::ComboBox::from_id_salt("dash_pm")
-                    .width(126.0)
-                    .selected_text(power_mode_label(&self.power_mode))
-                    .show_ui(ui, |ui| {
-                        for m in &pm_choices {
-                            if ui.selectable_label(self.power_mode == *m, power_mode_label(m)).clicked() {
-                                next_pm = Some(m.clone());
-                            }
-                        }
+                ui.set_min_height(178.0);
+                ui.horizontal(|ui| {
+                    icon_badge(ui, "battery", bat_col, 26.0);
+                    ui.label(text_semibold("Power", 13.5, TEXT_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(text_muted(if self.battery.ac_online { "AC Online" } else { "On Battery" }, 10.5));
                     });
-                if ui.button("Custom").clicked() {
-                    open_custom = true;
-                }
-            });
-            if let Some(m) = next_pm {
-                let sync_quiet = self.settings.sync_quiet_power_saver;
-                self.run_bg_action(ctx, "Applying power mode...", move || {
-                    let (ok, msg) = set_power_mode(&m, sync_quiet);
-                    ActionOutcome::simple(ok, msg)
                 });
-            }
-            if open_custom {
-                self.page = Page::Custom;
-                self.refresh_custom_page();
-            }
-
-            let cur_bat_mode = self.battery.mode();
-            let mut next_bat: Option<&'static str> = None;
-            control_card(&mut cols[0], Some("battery"), "Battery Mode", "Choose charging profile (Conservation caps at 80%).", 145.0, |ui| {
-                let lbl = match cur_bat_mode {
-                    "conservation" => "Conservation",
+                ui.add_space(6.0);
+                let pct_hero = self.battery.percent.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
+                let watt_s = self.battery.power_w.map_or_else(|| "0.0 W".to_owned(), |w| format!("{w:+.1} W"));
+                ui.horizontal(|ui| {
+                    ui.label(text_mono(&pct_hero, 24.0, bat_col));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(text_mono(&watt_s, 11.5, TEXT_SECONDARY));
+                    });
+                });
+                ui.add_space(4.0);
+                progress_bar(ui, bat_pct as f32 / 100.0, bat_col, 5.0);
+                ui.add_space(8.0);
+                let charge_lbl = match self.battery.mode() {
+                    "conservation" => "80% Limit",
                     "rapid" => "Rapid Charge",
                     _ => "Normal",
                 };
-                egui::ComboBox::from_id_salt("dash_bat")
-                    .width(136.0)
-                    .selected_text(lbl)
-                    .show_ui(ui, |ui| {
-                        for (k, l) in [("conservation", "Conservation"), ("normal", "Normal"), ("rapid", "Rapid Charge")] {
-                            if ui.selectable_label(cur_bat_mode == k, l).clicked() {
-                                next_bat = Some(k);
-                            }
-                        }
-                    });
+                meter_row_colored(ui, "Status", &self.battery.status, None, bat_col);
+                meter_row_colored(ui, "Profile", charge_lbl, None, bat_col);
+                let pch = self.metrics.pch_temp_c.map_or_else(|| "—".to_owned(), |v| format!("{v:.0}°C"));
+                let pch_col = self.metrics.pch_temp_c.map_or(ACCENT, thermal_color);
+                meter_row_colored(ui, "PCH Temp", &pch, Some((self.metrics.pch_temp_c.unwrap_or(0.0) / 100.0) as f32), pch_col);
             });
+
+            // Card 4: Memory & Storage
+            let cw3 = (cols[3].available_width() - 32.0).max(160.0);
+            sensor_card_frame().show(&mut cols[3], |ui| {
+                ui.set_width(cw3);
+                ui.set_min_height(178.0);
+                ui.horizontal(|ui| {
+                    icon_badge(ui, "memory", ACCENT, 26.0);
+                    ui.label(text_semibold("System", 13.5, TEXT_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(text_muted("RAM & NVMe", 10.5));
+                    });
+                });
+                ui.add_space(6.0);
+                let (ram_hero, ram_tot, ram_f) = match (self.metrics.ram_used_gb, self.metrics.ram_total_gb) {
+                    (Some(u), Some(t)) if t > 0.0 => (format!("{u:.1} GB"), format!("of {t:.0} GB"), (u / t) as f32),
+                    _ => ("—".to_owned(), String::new(), 0.0),
+                };
+                let ram_col = if ram_f > 0.85 { COLOR_WARN } else { ACCENT };
+                ui.horizontal(|ui| {
+                    ui.label(text_mono(&ram_hero, 24.0, TEXT_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(text_mono(&ram_tot, 11.5, TEXT_MUTED));
+                    });
+                });
+                ui.add_space(4.0);
+                progress_bar(ui, ram_f, ram_col, 5.0);
+                ui.add_space(8.0);
+                let rt = self.metrics.ram_temp_c;
+                meter_row_colored(
+                    ui,
+                    "RAM Temp",
+                    &rt.map_or_else(|| "—".into(), |v| format!("{v:.0}°C")),
+                    Some((rt.unwrap_or(0.0) / 100.0) as f32),
+                    rt.map_or(ACCENT, thermal_color),
+                );
+                let d1 = self.metrics.disk_temps_c.first().copied();
+                let d2 = self.metrics.disk_temps_c.get(1).copied();
+                meter_row_colored(
+                    ui,
+                    "NVMe 1",
+                    &d1.map_or_else(|| "—".into(), |v| format!("{v:.0}°C")),
+                    Some((d1.unwrap_or(0.0) / 100.0) as f32),
+                    d1.map_or(ACCENT, thermal_color),
+                );
+                meter_row_colored(
+                    ui,
+                    "NVMe 2",
+                    &d2.map_or_else(|| "—".into(), |v| format!("{v:.0}°C")),
+                    Some((d2.unwrap_or(0.0) / 100.0) as f32),
+                    d2.map_or(ACCENT, thermal_color),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // 2. Full-width Instant Power Mode Selector Strip
+        let mut next_pm: Option<String> = None;
+        let mut open_custom = false;
+        let pm_choices = self.power_choices.clone();
+        let pm_tint = power_mode_color(&self.power_mode);
+        let strip_w = (ui.available_width() - 32.0).max(320.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width(strip_w);
+            ui.horizontal(|ui| {
+                icon_badge(ui, "gauge", pm_tint, 34.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(text_semibold("Power Mode", 13.5, TEXT_PRIMARY));
+                    ui.label(text_muted("Instant hardware thermal profile (synced with Fn+Q)", 11.5));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .button("Tune")
+                        .on_hover_text("Open Custom Mode limits & fan curve")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open_custom = true;
+                    }
+                    ui.add_space(4.0);
+                    let opts: Vec<(usize, &str, Color32)> = pm_choices
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, m)| (idx, power_mode_label(m), power_mode_color(m)))
+                        .collect();
+                    let cur_idx = pm_choices.iter().position(|m| *m == self.power_mode).unwrap_or(0);
+                    if let Some(sel) = segmented_pills(ui, &opts, cur_idx)
+                        && let Some(chosen) = pm_choices.get(sel)
+                    {
+                        next_pm = Some(chosen.clone());
+                    }
+                });
+            });
+        });
+        if let Some(m) = next_pm {
+            let sync_quiet = self.settings.sync_quiet_power_saver;
+            self.run_bg_action(ctx, &format!("Switching to {} mode...", power_mode_label(&m)), move || {
+                let (ok, msg) = set_power_mode(&m, sync_quiet);
+                ActionOutcome::simple(ok, msg)
+            });
+        }
+        if open_custom {
+            self.page = Page::Custom;
+            self.refresh_custom_page();
+        }
+
+        ui.add_space(12.0);
+        let avail_hz = self.available_hz();
+
+        // 3. Symmetrical 2-column hardware control grid
+        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.columns(2, |cols| {
+            cols[0].spacing_mut().item_spacing.y = 8.0;
+            cols[1].spacing_mut().item_spacing.y = 8.0;
+
+            // Left Column: Charging + Input & Privacy
+            section_header(&mut cols[0], "Charging & Input", Some("Battery profile & hardware switches"));
+
+            let cur_bat_mode = self.battery.mode();
+            let mut next_bat: Option<&'static str> = None;
+            let bat_opts = [
+                ("conservation", "80% Limit", COLOR_SUCCESS),
+                ("normal", "Normal", ACCENT),
+                ("rapid", "Rapid", COLOR_WARN),
+            ];
+            control_card_tinted(
+                &mut cols[0],
+                Some("battery"),
+                COLOR_SUCCESS,
+                "Battery Mode",
+                "Cap charge at 80% to extend cell lifespan.",
+                252.0,
+                |ui| {
+                    if let Some(sel) = segmented_pills(ui, &bat_opts, cur_bat_mode) {
+                        next_bat = Some(sel);
+                    }
+                },
+            );
             if let Some(b) = next_bat {
                 self.run_bg_action(ctx, "Applying battery mode...", move || {
                     let (ok, msg) = set_battery_mode(b);
@@ -1072,18 +1231,15 @@ impl LltApp {
                 });
             }
 
-            cols[0].add_space(6.0);
-            cols[0].label(RichText::new("Input & Privacy").size(17.0).strong());
-
-            for (key, icon, title, sub, val_opt) in [
-                ("fn_lock", "lock", "Fn Lock", "Use F1-F12 media keys without holding Fn.", self.toggles.fn_lock),
-                ("touchpad", "touchpad", "Touchpad", "Enable or disable the built-in touchpad.", self.toggles.touchpad),
-                ("winkey", "winkey", "Win Key", "Enable or lock the Super/Windows key while gaming.", self.toggles.winkey),
-                ("camera_power", "camera", "Camera Power", "Hardware power switch for the integrated webcam.", self.toggles.camera_power),
+            for (key, icon, tint, title, sub, val_opt) in [
+                ("fn_lock", "lock", ACCENT, "Fn Lock", "Use F1–F12 media keys directly without holding Fn.", self.toggles.fn_lock),
+                ("touchpad", "touchpad", ACCENT, "Touchpad", "Enable or disable the built-in precision touchpad.", self.toggles.touchpad),
+                ("winkey", "winkey", COLOR_PURPLE, "Win Key", "Enable or lock the Super/Windows key while gaming.", self.toggles.winkey),
+                ("camera_power", "camera", COLOR_WARN, "Camera Power", "Hardware power switch for the integrated webcam.", self.toggles.camera_power),
             ] {
                 let mut checked = val_opt.unwrap_or(false);
                 let mut toggled = false;
-                control_card(&mut cols[0], Some(icon), title, sub, 56.0, |ui| {
+                control_card_tinted(&mut cols[0], Some(icon), tint, title, sub, 56.0, |ui| {
                     ui.add_enabled_ui(val_opt.is_some(), |ui| {
                         if toggle_switch(ui, &mut checked).changed() {
                             toggled = true;
@@ -1100,11 +1256,12 @@ impl LltApp {
 
             if let Some(mut fts) = self.flip_to_start {
                 let mut fts_toggled = false;
-                control_card(
+                control_card_tinted(
                     &mut cols[0],
-                    Some("display"),
+                    Some("power"),
+                    COLOR_SUCCESS,
                     "Flip to Start",
-                    "Automatically power on the laptop when opening the lid (UEFI FBSWIF).",
+                    "Power on automatically when opening the lid (UEFI FBSWIF).",
                     56.0,
                     |ui| {
                         if toggle_switch(ui, &mut fts).changed() {
@@ -1122,13 +1279,21 @@ impl LltApp {
 
             let mut mic_on = self.mic_muted.is_some_and(|m| !m);
             let mut mic_toggled = false;
-            control_card(&mut cols[0], Some("mic"), "Microphone", "Mute or unmute the default PipeWire microphone.", 56.0, |ui| {
-                ui.add_enabled_ui(self.mic_muted.is_some(), |ui| {
-                    if toggle_switch(ui, &mut mic_on).changed() {
-                        mic_toggled = true;
-                    }
-                });
-            });
+            control_card_tinted(
+                &mut cols[0],
+                Some("mic"),
+                if mic_on { ACCENT } else { COLOR_DANGER },
+                "Microphone",
+                "Mute or unmute the default PipeWire microphone.",
+                56.0,
+                |ui| {
+                    ui.add_enabled_ui(self.mic_muted.is_some(), |ui| {
+                        if toggle_switch(ui, &mut mic_on).changed() {
+                            mic_toggled = true;
+                        }
+                    });
+                },
+            );
             if mic_toggled {
                 self.run_bg_action(ctx, "Updating microphone...", move || {
                     let (ok, msg) = set_mic_muted(!mic_on);
@@ -1142,21 +1307,29 @@ impl LltApp {
             }
 
             // Right Column: Graphics + Display & Audio
-            cols[1].label(RichText::new("Graphics").size(17.0).strong());
+            section_header(&mut cols[1], "Graphics", Some("MUX & discrete GPU state"));
 
             let mut next_gm: Option<&'static str> = None;
-            control_card(&mut cols[1], Some("gpu"), "GPU Working Mode", "Select hybrid or dGPU mode. Switching MUX requires reboot.", 155.0, |ui| {
-                egui::ComboBox::from_id_salt("dash_gm")
-                    .width(146.0)
-                    .selected_text(gpu_mode_label(&self.gpu_working_mode))
-                    .show_ui(ui, |ui| {
-                        for (k, lbl) in GPU_WORKING_MODES {
-                            if ui.selectable_label(self.gpu_working_mode == k, lbl).clicked() {
-                                next_gm = Some(k);
+            control_card_tinted(
+                &mut cols[1],
+                Some("gpu"),
+                COLOR_PURPLE,
+                "GPU Working Mode",
+                "Switch hybrid or dGPU MUX profile (takes effect after reboot).",
+                160.0,
+                |ui| {
+                    egui::ComboBox::from_id_salt("dash_gm")
+                        .width(150.0)
+                        .selected_text(gpu_mode_label(&self.gpu_working_mode))
+                        .show_ui(ui, |ui| {
+                            for (k, lbl) in GPU_WORKING_MODES {
+                                if ui.selectable_label(self.gpu_working_mode == k, lbl).clicked() {
+                                    next_gm = Some(k);
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                },
+            );
             if let Some(gm) = next_gm {
                 self.run_bg_action(ctx, "Applying GPU working mode...", move || {
                     let (ok, msg) = set_gpu_working_mode(gm);
@@ -1168,20 +1341,21 @@ impl LltApp {
             let mut trigger_igpu = false;
             let mut trigger_info = false;
             let gpu_active = self.gpu.state == GpuState::Active;
-            let (dot_col, dot_txt, proc_txt) = match self.gpu.state {
+            let (dot_col, dot_txt, gpu_sub) = match self.gpu.state {
                 GpuState::Active => {
-                    let names: Vec<&str> = self.gpu.process_entries.iter().take(2).map(|p| p.name.as_str()).collect();
-                    let sub = if names.is_empty() {
-                        "Idle (0 active apps)".to_owned()
+                    let cnt = self.gpu.process_entries.len();
+                    let sub = if cnt == 0 {
+                        "Active — idle (0 apps)".to_owned()
                     } else {
-                        format!("{} app(s): {}", self.gpu.process_entries.len(), names.join(", "))
+                        let names: Vec<&str> = self.gpu.process_entries.iter().take(2).map(|p| p.name.as_str()).collect();
+                        format!("{cnt} app(s): {}", names.join(", "))
                     };
-                    (Color32::from_rgb(0x22, 0xC5, 0x5E), format!("Active ({})", self.gpu.pstate), sub)
+                    (COLOR_SUCCESS, format!("Active {}", self.gpu.pstate), sub)
                 }
-                GpuState::Sleeping => (Color32::from_rgb(0xEF, 0x44, 0x44), "Powered Off".to_owned(), "Sleeping in D3cold".to_owned()),
-                GpuState::Unavailable => (TEXT_MUTED, "Unavailable".to_owned(), "nvidia-smi unavailable".to_owned()),
+                GpuState::Sleeping => (COLOR_SUCCESS, "D3cold Off".to_owned(), "Sleeping cleanly at 0 W without waking".to_owned()),
+                GpuState::Unavailable => (TEXT_MUTED, "Unavailable".to_owned(), "nvidia-smi not detected".to_owned()),
             };
-            control_card(&mut cols[1], Some("chip"), "Discrete GPU", "RTX 5050 state without waking D3cold.", 280.0, |ui| {
+            control_card_tinted(&mut cols[1], Some("chip"), dot_col, "Discrete GPU", &gpu_sub, 260.0, |ui| {
                 ui.menu_button("Deactivate", |ui| {
                     if ui.add_enabled(gpu_active, egui::Button::new("Kill dGPU User Apps")).clicked() {
                         trigger_kill = true;
@@ -1197,17 +1371,15 @@ impl LltApp {
                         ui.close_menu();
                     }
                 });
-                if ui.button("i").on_hover_text("Inspect dGPU processes & Runtime D3 status").clicked() {
+                if ui
+                    .button("Inspect")
+                    .on_hover_text("View active dGPU processes & Runtime D3 status")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     trigger_info = true;
                 }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        status_dot(ui, dot_col);
-                        ui.label(RichText::new(&dot_txt).size(12.0).strong());
-                    });
-                    ui.label(RichText::new(&proc_txt).size(10.5).color(TEXT_MUTED));
-                });
+                pill_badge(ui, &dot_txt, Some(dot_col), dot_col);
             });
             if trigger_kill {
                 let paths = self.paths.clone();
@@ -1227,11 +1399,11 @@ impl LltApp {
                 self.refresh_telemetry(ctx, true);
             }
 
-            cols[1].add_space(6.0);
-            cols[1].label(RichText::new("Display & Audio").size(17.0).strong());
+            cols[1].add_space(4.0);
+            section_header(&mut cols[1], "Display & Audio", Some("KDE Wayland panel & PipeWire"));
 
             let disp_sub = match self.display.as_ref().and_then(|d| d.current_mode.as_ref().map(|m| (d, m))) {
-                Some((d, m)) => format!("{}: {}x{} @ {} Hz", d.output_name, m.width, m.height, m.rounded_hz()),
+                Some((d, m)) => format!("{}: {}×{} @ {} Hz", d.output_name, m.width, m.height, m.rounded_hz()),
                 None => "Change panel refresh rate via KDE Wayland.".to_owned(),
             };
             let cur_hz = self
@@ -1240,17 +1412,29 @@ impl LltApp {
                 .and_then(|d| d.current_mode.as_ref())
                 .map_or(144, DisplayMode::rounded_hz);
             let mut next_hz: Option<u32> = None;
-            control_card(&mut cols[1], Some("display"), "Refresh Rate", &disp_sub, 136.0, |ui| {
-                egui::ComboBox::from_id_salt("dash_hz")
-                    .width(126.0)
-                    .selected_text(format!("{cur_hz} Hz"))
-                    .show_ui(ui, |ui| {
-                        for &hz in &avail_hz {
-                            if ui.selectable_label(cur_hz == hz, format!("{hz} Hz")).clicked() {
-                                next_hz = Some(hz);
+            control_card_tinted(&mut cols[1], Some("display"), ACCENT, "Refresh Rate", &disp_sub, 195.0, |ui| {
+                if avail_hz.len() <= 3 {
+                    let labels: Vec<String> = avail_hz.iter().map(|hz| format!("{hz} Hz")).collect();
+                    let opts: Vec<(u32, &str, Color32)> = avail_hz
+                        .iter()
+                        .zip(labels.iter())
+                        .map(|(&hz, s)| (hz, s.as_str(), if hz >= 120 { ACCENT } else { COLOR_SUCCESS }))
+                        .collect();
+                    if let Some(sel) = segmented_pills(ui, &opts, cur_hz) {
+                        next_hz = Some(sel);
+                    }
+                } else {
+                    egui::ComboBox::from_id_salt("dash_hz")
+                        .width(126.0)
+                        .selected_text(format!("{cur_hz} Hz"))
+                        .show_ui(ui, |ui| {
+                            for &hz in &avail_hz {
+                                if ui.selectable_label(cur_hz == hz, format!("{hz} Hz")).clicked() {
+                                    next_hz = Some(hz);
+                                }
                             }
-                        }
-                    });
+                        });
+                }
             });
             if let Some(hz) = next_hz {
                 self.apply_hz(hz, ctx);
@@ -1270,28 +1454,36 @@ impl LltApp {
             let cur_scale = self.display.as_ref().map_or(1.0, |d| d.scale);
             let mut next_res: Option<(u32, u32)> = None;
             let mut next_scale: Option<f64> = None;
-            control_card(&mut cols[1], Some("display"), "Resolution & Scale", "Switch panel resolution or KDE Wayland display scaling.", 195.0, |ui| {
-                egui::ComboBox::from_id_salt("dash_scale")
-                    .width(72.0)
-                    .selected_text(format!("{}%", (cur_scale * 100.0).round() as u32))
-                    .show_ui(ui, |ui| {
-                        for sc in [1.0, 1.25, 1.5, 1.75, 2.0] {
-                            if ui.selectable_label((cur_scale - sc).abs() < 0.05, format!("{}%", (sc * 100.0) as u32)).clicked() {
-                                next_scale = Some(sc);
+            control_card_tinted(
+                &mut cols[1],
+                Some("display"),
+                ACCENT,
+                "Resolution & Scale",
+                "Switch panel resolution or KDE fractional scaling.",
+                198.0,
+                |ui| {
+                    egui::ComboBox::from_id_salt("dash_scale")
+                        .width(72.0)
+                        .selected_text(format!("{}%", (cur_scale * 100.0).round() as u32))
+                        .show_ui(ui, |ui| {
+                            for sc in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                                if ui.selectable_label((cur_scale - sc).abs() < 0.05, format!("{}%", (sc * 100.0) as u32)).clicked() {
+                                    next_scale = Some(sc);
+                                }
                             }
-                        }
-                    });
-                egui::ComboBox::from_id_salt("dash_res")
-                    .width(104.0)
-                    .selected_text(format!("{}x{}", cur_res.0, cur_res.1))
-                    .show_ui(ui, |ui| {
-                        for &(w, h) in &res_list {
-                            if ui.selectable_label(cur_res == (w, h), format!("{w}x{h}")).clicked() {
-                                next_res = Some((w, h));
+                        });
+                    egui::ComboBox::from_id_salt("dash_res")
+                        .width(106.0)
+                        .selected_text(format!("{}x{}", cur_res.0, cur_res.1))
+                        .show_ui(ui, |ui| {
+                            for &(w, h) in &res_list {
+                                if ui.selectable_label(cur_res == (w, h), format!("{w}x{h}")).clicked() {
+                                    next_res = Some((w, h));
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                },
+            );
             if let Some((w, h)) = next_res {
                 self.run_bg_action(ctx, &format!("Switching resolution to {w}x{h}..."), move || {
                     let (ok, msg) = set_resolution(w, h);
@@ -1315,31 +1507,26 @@ impl LltApp {
                 });
             }
 
-            let mut dpms_clicked = false;
-            control_card(&mut cols[1], Some("display"), "Turn Off Display", "Put the screen to sleep via DPMS (move mouse or press a key to wake).", 96.0, |ui| {
-                if ui.button("Turn Off").clicked() {
-                    dpms_clicked = true;
-                }
-            });
-            if dpms_clicked {
-                self.run_bg_action(ctx, "Turning off display...", || {
-                    let (ok, msg) = turn_off_screen();
-                    ActionOutcome::simple(ok, msg)
-                });
-            }
-
             if let Some(mut br) = self.brightness_pct {
                 let mut apply_br = false;
                 let mut dragging = false;
-                control_card(&mut cols[1], Some("sun"), "Display Brightness", "Adjust internal panel backlight via KDE Wayland.", 185.0, |ui| {
-                    ui.label(format!("{br}%"));
-                    ui.spacing_mut().slider_width = 120.0;
-                    let resp = ui.add(egui::Slider::new(&mut br, 5..=100).show_value(false));
-                    dragging = resp.dragged();
-                    if resp.drag_stopped() || (resp.changed() && !dragging) {
-                        apply_br = true;
-                    }
-                });
+                control_card_tinted(
+                    &mut cols[1],
+                    Some("sun"),
+                    COLOR_WARN,
+                    "Display Brightness",
+                    "Adjust internal panel backlight intensity.",
+                    192.0,
+                    |ui| {
+                        ui.label(text_mono(format!("{br:>3}%"), 12.0, TEXT_PRIMARY));
+                        ui.spacing_mut().slider_width = 122.0;
+                        let resp = ui.add(egui::Slider::new(&mut br, 5..=100).show_value(false));
+                        dragging = resp.dragged();
+                        if resp.drag_stopped() || (resp.changed() && !dragging) {
+                            apply_br = true;
+                        }
+                    },
+                );
                 self.brightness_dragging = dragging;
                 self.brightness_pct = Some(br);
                 if apply_br {
@@ -1354,19 +1541,27 @@ impl LltApp {
             let mut spk_vol = self.speaker_vol.unwrap_or(50);
             let mut spk_mute_changed = false;
             let mut spk_vol_changed = false;
-            control_card(&mut cols[1], Some("speaker"), "Speaker", "Adjust default PipeWire output volume or mute.", 220.0, |ui| {
-                ui.add_enabled_ui(self.speaker_muted.is_some(), |ui| {
-                    if toggle_switch(ui, &mut spk_on).changed() {
-                        spk_mute_changed = true;
-                    }
-                    ui.label(format!("{spk_vol}%"));
-                    ui.spacing_mut().slider_width = 100.0;
-                    let resp = ui.add(egui::Slider::new(&mut spk_vol, 0..=100).show_value(false));
-                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                        spk_vol_changed = true;
-                    }
-                });
-            });
+            control_card_tinted(
+                &mut cols[1],
+                Some("speaker"),
+                if spk_on { ACCENT } else { TEXT_MUTED },
+                "Speaker",
+                "Adjust default PipeWire output volume or mute.",
+                224.0,
+                |ui| {
+                    ui.add_enabled_ui(self.speaker_muted.is_some(), |ui| {
+                        if toggle_switch(ui, &mut spk_on).changed() {
+                            spk_mute_changed = true;
+                        }
+                        ui.label(text_mono(format!("{spk_vol:>3}%"), 12.0, TEXT_PRIMARY));
+                        ui.spacing_mut().slider_width = 102.0;
+                        let resp = ui.add(egui::Slider::new(&mut spk_vol, 0..=100).show_value(false));
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            spk_vol_changed = true;
+                        }
+                    });
+                },
+            );
             if self.speaker_vol.is_some() {
                 self.speaker_vol = Some(spk_vol);
             }
@@ -1392,23 +1587,89 @@ impl LltApp {
                     }
                 });
             }
+
+            let mut dpms_clicked = false;
+            control_card_tinted(
+                &mut cols[1],
+                Some("power"),
+                TEXT_SECONDARY,
+                "Turn Off Display",
+                "Sleep panel via DPMS (move mouse or press a key to wake).",
+                104.0,
+                |ui| {
+                    if ui
+                        .button("Turn Off")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        dpms_clicked = true;
+                    }
+                },
+            );
+            if dpms_clicked {
+                self.run_bg_action(ctx, "Turning off display...", || {
+                    let (ok, msg) = turn_off_screen();
+                    ActionOutcome::simple(ok, msg)
+                });
+            }
         });
     }
 
-    fn draw_battery(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Battery").size(24.0).strong());
-        ui.add_space(6.0);
+    fn draw_battery(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pct_val = self.battery.percent.unwrap_or(0);
+        let bat_col = battery_color(pct_val, self.battery.ac_online);
         let pct = self.battery.percent.map_or_else(|| "—%".to_owned(), |v| format!("{v}%"));
-        let sub = format!(
-            "{}, {}",
-            if self.battery.ac_online { "Connected" } else { "On battery" },
-            self.battery.status.to_lowercase()
-        );
-        ui.label(RichText::new(pct).size(36.0).strong());
-        ui.label(RichText::new(sub).size(12.5).color(TEXT_MUTED));
-        ui.add_space(10.0);
-
         let rate = self.battery.power_w.map_or_else(|| "0.00 W".into(), |w| format!("{w:+.2} W"));
+        let cur_bat_mode = self.battery.mode();
+        let mut next_bat: Option<&'static str> = None;
+
+        // Hero Battery Banner
+        let hero_w = (ui.available_width() - 32.0).max(320.0);
+        sensor_card_frame().show(ui, |ui| {
+            ui.set_width(hero_w);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(text_mono(&pct, 38.0, bat_col));
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(4.0);
+                            let st_lbl = format!(
+                                "{} • {}",
+                                if self.battery.ac_online { "AC Connected" } else { "On Battery" },
+                                self.battery.status
+                            );
+                            pill_badge(ui, &st_lbl, Some(bat_col), bat_col);
+                            ui.add_space(2.0);
+                            ui.label(text_mono(format!("Live power: {rate}"), 12.0, TEXT_SECONDARY));
+                        });
+                    });
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let bat_opts = [
+                        ("conservation", "Conservation 80%", COLOR_SUCCESS),
+                        ("normal", "Normal", ACCENT),
+                        ("rapid", "Rapid Charge", COLOR_WARN),
+                    ];
+                    if let Some(sel) = segmented_pills(ui, &bat_opts, cur_bat_mode) {
+                        next_bat = Some(sel);
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            progress_bar(ui, pct_val as f32 / 100.0, bat_col, 8.0);
+        });
+        if let Some(b) = next_bat {
+            self.run_bg_action(ctx, "Applying battery mode...", move || {
+                let (ok, msg) = set_battery_mode(b);
+                ActionOutcome::simple(ok, msg)
+            });
+        }
+
+        ui.add_space(14.0);
+        section_header(ui, "Battery Telemetry", Some("Live EC readings & pack health"));
+        ui.add_space(6.0);
+
         let minmax = match (self.min_bat_w, self.max_bat_w) {
             (Some(mn), Some(mx)) => format!("{mn:+.2} W / {mx:+.2} W"),
             _ => "0.00 W / 0.00 W".to_owned(),
@@ -1420,7 +1681,7 @@ impl LltApp {
             _ => "—".to_owned(),
         };
         let cycles = match (self.battery.cycle_count, self.battery.voltage_v) {
-            (Some(c), Some(v)) => format!("{c} cycles  |  {v:.2} V"),
+            (Some(c), Some(v)) => format!("{c} cycles • {v:.2} V"),
             _ => "—".to_owned(),
         };
         let on_bat = match self.on_battery_since {
@@ -1428,461 +1689,66 @@ impl LltApp {
                 let mins = since.elapsed().as_secs() / 60;
                 format!("{}h {}m", mins / 60, mins % 60)
             }
-            None => "On AC".to_owned(),
+            None => "On AC Power".to_owned(),
+        };
+        let mode_lbl = match cur_bat_mode {
+            "conservation" => "Conservation (80% cap)",
+            "rapid" => "Rapid Charge",
+            _ => "Normal (100%)",
         };
 
-        for (title, desc, val) in [
-            ("Discharge / charge rate", "Rate at which battery is charged (+) or discharged (-).", rate),
-            ("Min / max rate (session)", "Minimum and maximum power rate observed this session.", minmax),
-            ("Current capacity", "Current energy stored in the battery.", cur_wh),
-            ("Full charge capacity", "Measured battery capacity when fully charged.", full_wh),
-            ("Design capacity & health", "Factory capacity and current battery health.", design),
-            ("Cycle count & voltage", "Total charge cycles and live pack voltage.", cycles),
-            ("On battery duration", "Time elapsed since AC adapter was unplugged.", on_bat),
-        ] {
-            kv_row_card(ui, title, desc, &val);
-            ui.add_space(4.0);
-        }
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.columns(2, |cols| {
+            cols[0].spacing_mut().item_spacing.y = 8.0;
+            cols[1].spacing_mut().item_spacing.y = 8.0;
+
+            metric_tile_card(&mut cols[0], "actions", bat_col, "Charge / Discharge Rate", &rate, "Positive (+) charging, negative (-) discharging");
+            metric_tile_card(&mut cols[1], "gauge", ACCENT, "Session Min / Max Rate", &minmax, "Lowest and highest observed power draw this session");
+
+            metric_tile_card(&mut cols[0], "battery", ACCENT, "Current Energy Stored", &cur_wh, "Live remaining energy in the battery pack");
+            metric_tile_card(&mut cols[1], "battery", COLOR_SUCCESS, "Full Charge Capacity", &full_wh, "Measured capacity when charged to 100%");
+
+            metric_tile_card(&mut cols[0], "shield", COLOR_SUCCESS, "Design Capacity & Health", &design, "Factory rated capacity and remaining pack health");
+            metric_tile_card(&mut cols[1], "chip", COLOR_PURPLE, "Cycle Count & Voltage", &cycles, "Total charge cycles and live pack terminal voltage");
+
+            metric_tile_card(&mut cols[0], "info", COLOR_WARN, "On Battery Duration", &on_bat, "Elapsed time since AC adapter was disconnected");
+            metric_tile_card(&mut cols[1], "sliders", ACCENT, "Active Charging Mode", mode_lbl, "Hardware EC charging mode written to legion_laptop");
+        });
     }
 
     fn draw_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new("Actions").size(24.0).strong());
-        ui.label(RichText::new("Automatic rules run via llt-loq-daemon on AC plug/unplug, login, and sleep/resume (auto-saves).").size(12.0).color(TEXT_MUTED));
-        ui.add_space(8.0);
-
         let mut dirty = false;
-        control_card(ui, Some("actions"), "Enable", "Master switch for automatic AC/battery and persistent refresh rate rules.", 56.0, |ui| {
-            if toggle_switch(ui, &mut self.settings.automation_enabled).changed() {
-                dirty = true;
-            }
-        });
-
-        let mut quick: Option<&'static str> = None;
-        control_card(ui, Some("gauge"), "Quick Actions", "One-click presets: Battery Saver (Quiet+60Hz+RGB Off), Balanced (144Hz), Gaming (Perf+144Hz+WinLock).", 340.0, |ui| {
-            if ui.button("Gaming Mode").clicked() {
-                quick = Some("gaming");
-            }
-            if ui.button("Balanced Daily").clicked() {
-                quick = Some("balanced");
-            }
-            if ui.button("Battery Saver").clicked() {
-                quick = Some("battery_saver");
-            }
-        });
-        if let Some(q) = quick {
-            self.run_quick_action(q, ctx);
-        }
-
-        let avail_hz = self.available_hz();
-        let pm_choices = self.power_choices.clone();
-        control_card(ui, Some("battery"), "When AC power adapter is connected", "Target refresh rate and optional power mode on charger (AC or USB-C PD).", 340.0, |ui| {
-            egui::ComboBox::from_id_salt("act_ac_pm")
-                .width(116.0)
-                .selected_text(power_mode_label(&self.settings.ac_power_mode))
-                .show_ui(ui, |ui| {
-                    for m in &pm_choices {
-                        if ui.selectable_label(self.settings.ac_power_mode == *m, power_mode_label(m)).clicked() {
-                            self.settings.ac_power_mode.clone_from(m);
-                            dirty = true;
-                        }
-                    }
-                });
-            ui.label("Power:");
-            egui::ComboBox::from_id_salt("act_ac_hz")
-                .width(72.0)
-                .selected_text(format!("{} Hz", self.settings.ac_refresh_rate_hz))
-                .show_ui(ui, |ui| {
-                    for &hz in &avail_hz {
-                        if ui.selectable_label(self.settings.ac_refresh_rate_hz == hz, format!("{hz} Hz")).clicked() {
-                            self.settings.ac_refresh_rate_hz = hz;
-                            dirty = true;
-                        }
-                    }
-                });
-            ui.label("Hz:");
-        });
-
-        control_card(ui, Some("battery"), "When AC power adapter is disconnected", "Target refresh rate and optional power mode on battery.", 340.0, |ui| {
-            egui::ComboBox::from_id_salt("act_bat_pm")
-                .width(116.0)
-                .selected_text(power_mode_label(&self.settings.battery_power_mode))
-                .show_ui(ui, |ui| {
-                    for m in &pm_choices {
-                        if ui.selectable_label(self.settings.battery_power_mode == *m, power_mode_label(m)).clicked() {
-                            self.settings.battery_power_mode.clone_from(m);
-                            dirty = true;
-                        }
-                    }
-                });
-            ui.label("Power:");
-            egui::ComboBox::from_id_salt("act_bat_hz")
-                .width(72.0)
-                .selected_text(format!("{} Hz", self.settings.battery_refresh_rate_hz))
-                .show_ui(ui, |ui| {
-                    for &hz in &avail_hz {
-                        if ui.selectable_label(self.settings.battery_refresh_rate_hz == hz, format!("{hz} Hz")).clicked() {
-                            self.settings.battery_refresh_rate_hz = hz;
-                            dirty = true;
-                        }
-                    }
-                });
-            ui.label("Hz:");
-        });
-
-        control_card(ui, Some("display"), "Persistent Refresh Rate", "Re-apply saved AC/Battery Hz after reboot, login, and sleep/wake.", 56.0, |ui| {
-            if toggle_switch(ui, &mut self.settings.persist_refresh_rate).changed() {
-                dirty = true;
-            }
-        });
-
-        control_card(ui, Some("gauge"), "Auto-switch Power Mode", "Automatically apply the AC/Battery Power Mode above when charger state changes.", 56.0, |ui| {
-            if toggle_switch(ui, &mut self.settings.auto_power_mode).changed() {
-                dirty = true;
-            }
-        });
-
-        control_card(ui, Some("sliders"), "Quiet Mode Power Saver Sync", "Keep Fedora tuned-ppd on power-saver when Quiet mode is active on AC.", 56.0, |ui| {
-            if toggle_switch(ui, &mut self.settings.sync_quiet_power_saver).changed() {
-                dirty = true;
-            }
-        });
-
-        let mut next_auto: Option<AutostartMode> = None;
-        control_card(ui, Some("home"), "Run at Startup (Autorun)", "Start Lenovo Legion Toolkit automatically when you log in to KDE (~/.config/autostart).", 185.0, |ui| {
-            egui::ComboBox::from_id_salt("act_autorun")
-                .width(175.0)
-                .selected_text(self.autostart.label())
-                .show_ui(ui, |ui| {
-                    for mode in AutostartMode::ALL {
-                        if ui.selectable_label(self.autostart == mode, mode.label()).clicked() {
-                            next_auto = Some(mode);
-                        }
-                    }
-                });
-        });
-        if let Some(m) = next_auto {
-            match set_autostart_mode(m, None, None, None) {
-                Ok(msg) => {
-                    self.autostart = m;
-                    self.set_status(msg, true);
-                }
-                Err(e) => self.set_status(e, false),
-            }
-        }
-
-        control_card(ui, Some("home"), "Minimize on Close", "Hide to system tray instead of quitting when closing the window.", 56.0, |ui| {
-            if toggle_switch(ui, &mut self.settings.minimize_to_tray).changed() {
-                dirty = true;
-            }
-        });
-
-        control_card(
-            ui,
-            Some("info"),
-            "On-Screen Notifications (OSD)",
-            "Floating Wayland overlay for Fn+Q power modes, AC changes, refresh rate, and hardware toggles.",
-            350.0,
-            |ui| {
-                if toggle_switch(ui, &mut self.settings.notify_power_mode).changed() {
-                    dirty = true;
-                }
-                if ui.button("Test").clicked() {
-                    trigger_osd(&OsdNotification::new(
-                        OsdKind::from_power_mode(&self.power_mode),
-                        power_mode_label(&self.power_mode),
-                        self.settings.osd_position,
-                        self.settings.osd_duration_ms,
-                    ));
-                }
-                let dur_lbl = match self.settings.osd_duration_ms {
-                    0..=1500 => "1.2s",
-                    1501..=2600 => "2.0s",
-                    _ => "3.5s",
-                };
-                egui::ComboBox::from_id_salt("osd_dur")
-                    .width(64.0)
-                    .selected_text(dur_lbl)
-                    .show_ui(ui, |ui| {
-                        for (ms, lbl) in [(1200u32, "1.2s"), (2000, "2.0s"), (3500, "3.5s")] {
-                            if ui.selectable_label(self.settings.osd_duration_ms == ms, lbl).clicked() {
-                                self.settings.osd_duration_ms = ms;
-                                dirty = true;
-                            }
-                        }
-                    });
-                egui::ComboBox::from_id_salt("osd_pos")
-                    .width(120.0)
-                    .selected_text(self.settings.osd_position.label())
-                    .show_ui(ui, |ui| {
-                        for pos in OsdPosition::ALL {
-                            if ui.selectable_label(self.settings.osd_position == pos, pos.label()).clicked() {
-                                self.settings.osd_position = pos;
-                                dirty = true;
-                            }
-                        }
-                    });
-            },
-        );
-
-        ui.add_space(6.0);
-        let rules_w = (ui.available_width() - 32.0).max(300.0);
-        card_frame().show(ui, |ui| {
-            ui.set_width(rules_w);
-            ui.label(RichText::new("Custom Automation Rules").size(14.0).strong());
-            ui.label(
-                RichText::new("Edge-triggered rules with optional auto-revert evaluated by llt-loq-daemon.")
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(6.0);
-
-            let trig_labels = [
-                "Process Running",
-                "Wi-Fi Connected",
-                "On AC Power",
-                "On Battery",
-                "Time Window",
-                "Battery <= %",
-                "External Display",
-                "Lid Closed",
-            ];
-            let tri_labels = ["—", "On", "Off"];
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.rule_name).desired_width(115.0).hint_text("Rule name"));
-                egui::ComboBox::from_id_salt("rule_trig_kind")
-                    .width(126.0)
-                    .selected_text(trig_labels[self.rule_trigger_kind.min(7) as usize])
-                    .show_ui(ui, |ui| {
-                        for (i, lbl) in trig_labels.iter().enumerate() {
-                            ui.selectable_value(&mut self.rule_trigger_kind, i as u8, *lbl);
-                        }
-                    });
-                match self.rule_trigger_kind {
-                    0 => {
-                        ui.add(egui::TextEdit::singleline(&mut self.rule_trigger_val).desired_width(125.0).hint_text("e.g. Cyberpunk2077.exe"));
-                    }
-                    1 => {
-                        ui.add(egui::TextEdit::singleline(&mut self.rule_trigger_val).desired_width(120.0).hint_text("Wi-Fi SSID"));
-                    }
-                    4 => {
-                        ui.add(egui::TextEdit::singleline(&mut self.rule_start_hhmm).desired_width(52.0).hint_text("22:00"));
-                        ui.label("-");
-                        ui.add(egui::TextEdit::singleline(&mut self.rule_end_hhmm).desired_width(52.0).hint_text("06:00"));
-                    }
-                    5 => {
-                        ui.add(egui::DragValue::new(&mut self.rule_bat_thresh).range(5..=95).suffix("%"));
-                    }
-                    _ => {}
-                }
-                egui::ComboBox::from_id_salt("rule_pm")
-                    .width(96.0)
-                    .selected_text(if self.rule_power.is_empty() { "Power: —" } else { power_mode_label(&self.rule_power) })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.rule_power, String::new(), "Power: —");
-                        for m in &pm_choices {
-                            ui.selectable_value(&mut self.rule_power, m.clone(), power_mode_label(m));
-                        }
-                    });
-                egui::ComboBox::from_id_salt("rule_hz")
-                    .width(74.0)
-                    .selected_text(if self.rule_hz == 0 { "Hz: —".to_owned() } else { format!("{} Hz", self.rule_hz) })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.rule_hz, 0, "Hz: —");
-                        for &hz in &avail_hz {
-                            ui.selectable_value(&mut self.rule_hz, hz, format!("{hz} Hz"));
-                        }
-                    });
-                ui.label("Bright:");
-                ui.add(egui::DragValue::new(&mut self.rule_bright).range(-1..=100).custom_formatter(|v, _| {
-                    if v < 0.0 { "—".to_owned() } else { format!("{}%", v as i32) }
-                }));
-                ui.label("RGB:");
-                ui.add(egui::DragValue::new(&mut self.rule_rgb).range(-1..=9).custom_formatter(|v, _| {
-                    if v < 0.0 { "—".to_owned() } else { format!("{}", v as i32) }
-                }));
-                egui::ComboBox::from_id_salt("rule_rgb_prof")
-                    .width(82.0)
-                    .selected_text(if self.rule_rgb_prof == 0 { "RGB P: —".to_owned() } else { format!("RGB P{}", self.rule_rgb_prof) })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.rule_rgb_prof, 0, "RGB P: —");
-                        for p in 1..=6u8 {
-                            ui.selectable_value(&mut self.rule_rgb_prof, p, format!("Profile {p}"));
-                        }
-                    });
-                egui::ComboBox::from_id_salt("rule_bat_mode")
-                    .width(96.0)
-                    .selected_text(match self.rule_bat_mode.as_str() {
-                        "conservation" => "Bat: 80%",
-                        "normal" => "Bat: Norm",
-                        "rapid" => "Bat: Rapid",
-                        _ => "Bat: —",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.rule_bat_mode, String::new(), "Bat: —");
-                        ui.selectable_value(&mut self.rule_bat_mode, "conservation".to_owned(), "Conservation");
-                        ui.selectable_value(&mut self.rule_bat_mode, "normal".to_owned(), "Normal");
-                        ui.selectable_value(&mut self.rule_bat_mode, "rapid".to_owned(), "Rapid Charge");
-                    });
-                egui::ComboBox::from_id_salt("rule_mf")
-                    .width(86.0)
-                    .selected_text(format!("MaxFan: {}", tri_labels[self.rule_max_fan.min(2) as usize]))
-                    .show_ui(ui, |ui| {
-                        for (i, l) in tri_labels.iter().enumerate() {
-                            ui.selectable_value(&mut self.rule_max_fan, i as u8, format!("MaxFan: {l}"));
-                        }
-                    });
-                egui::ComboBox::from_id_salt("rule_mic")
-                    .width(78.0)
-                    .selected_text(match self.rule_mic_mute { 1 => "Mic: Mute", 2 => "Mic: On", _ => "Mic: —" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.rule_mic_mute, 0, "Mic: —");
-                        ui.selectable_value(&mut self.rule_mic_mute, 1, "Mic: Mute");
-                        ui.selectable_value(&mut self.rule_mic_mute, 2, "Mic: On");
-                    });
-                egui::ComboBox::from_id_salt("rule_spk")
-                    .width(82.0)
-                    .selected_text(match self.rule_spk_mute { 1 => "Spk: Mute", 2 => "Spk: On", _ => "Spk: —" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.rule_spk_mute, 0, "Spk: —");
-                        ui.selectable_value(&mut self.rule_spk_mute, 1, "Spk: Mute");
-                        ui.selectable_value(&mut self.rule_spk_mute, 2, "Spk: On");
-                    });
-                ui.checkbox(&mut self.rule_revert, "Revert on exit");
-
-                if ui.add(primary_button("Add Rule")).clicked() {
-                    let parse_hhmm = |s: &str| -> Option<u16> {
-                        let (h, m) = s.trim().split_once(':')?;
-                        let hh: u16 = h.parse().ok()?;
-                        let mm: u16 = m.parse().ok()?;
-                        (hh <= 23 && mm <= 59).then_some(hh * 100 + mm)
-                    };
-                    let trigger_res: Result<RuleTrigger, &str> = match self.rule_trigger_kind {
-                        0 => {
-                            let v = self.rule_trigger_val.trim();
-                            if v.is_empty() { Err("Enter a process name") } else { Ok(RuleTrigger::ProcessRunning(v.to_owned())) }
-                        }
-                        1 => {
-                            let v = self.rule_trigger_val.trim();
-                            if v.is_empty() { Err("Enter a Wi-Fi SSID") } else { Ok(RuleTrigger::WifiConnected(v.to_owned())) }
-                        }
-                        2 => Ok(RuleTrigger::OnAc),
-                        3 => Ok(RuleTrigger::OnBattery),
-                        4 => match (parse_hhmm(&self.rule_start_hhmm), parse_hhmm(&self.rule_end_hhmm)) {
-                            (Some(s), Some(e)) => Ok(RuleTrigger::TimeWindow { start_hhmm: s, end_hhmm: e }),
-                            _ => Err("Use HH:MM time format (e.g. 22:00)"),
-                        },
-                        5 => Ok(RuleTrigger::BatteryBelow(self.rule_bat_thresh)),
-                        6 => Ok(RuleTrigger::ExternalDisplayConnected),
-                        _ => Ok(RuleTrigger::LidClosed),
-                    };
-                    let has_action = !self.rule_power.is_empty()
-                        || self.rule_hz > 0
-                        || self.rule_bright >= 0
-                        || self.rule_rgb >= 0
-                        || self.rule_rgb_prof > 0
-                        || !self.rule_bat_mode.is_empty()
-                        || self.rule_max_fan > 0
-                        || self.rule_mic_mute > 0
-                        || self.rule_spk_mute > 0;
-                    match trigger_res {
-                        Err(err) => self.set_status(err, false),
-                        Ok(_) if !has_action => self.set_status("Pick at least one action", false),
-                        Ok(trigger) => {
-                            let name = if self.rule_name.trim().is_empty() {
-                                trigger.label()
-                            } else {
-                                self.rule_name.trim().to_owned()
-                            };
-                            self.settings.rules.push(AutomationRule {
-                                name,
-                                enabled: true,
-                                trigger,
-                                power_mode: (!self.rule_power.is_empty()).then(|| self.rule_power.clone()),
-                                refresh_rate_hz: (self.rule_hz > 0).then_some(self.rule_hz),
-                                brightness_pct: (self.rule_bright >= 0).then_some(self.rule_bright as u8),
-                                rgb_brightness: (self.rule_rgb >= 0).then_some(self.rule_rgb as u8),
-                                rgb_profile: (self.rule_rgb_prof > 0).then_some(self.rule_rgb_prof),
-                                battery_mode: (!self.rule_bat_mode.is_empty()).then(|| self.rule_bat_mode.clone()),
-                                max_fan: match self.rule_max_fan { 1 => Some(true), 2 => Some(false), _ => None },
-                                mic_muted: match self.rule_mic_mute { 1 => Some(true), 2 => Some(false), _ => None },
-                                speaker_muted: match self.rule_spk_mute { 1 => Some(true), 2 => Some(false), _ => None },
-                                revert_on_exit: self.rule_revert,
-                            });
-                            self.rule_name.clear();
-                            self.rule_trigger_val.clear();
-                            dirty = true;
-                        }
-                    }
-                }
-            });
-
-            if !self.settings.rules.is_empty() {
-                ui.add_space(6.0);
-                let mut remove_idx: Option<usize> = None;
-                for (i, rule) in self.settings.rules.iter_mut().enumerate() {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.checkbox(&mut rule.enabled, "").changed() {
-                            dirty = true;
-                        }
-                        ui.label(RichText::new(&rule.name).strong());
-                        ui.label(RichText::new(format!("[{}]", rule.trigger.label())).size(11.5).color(TEXT_MUTED));
-                        let mut acts = Vec::new();
-                        if let Some(ref pm) = rule.power_mode {
-                            acts.push(format!("Power={}", power_mode_label(pm)));
-                        }
-                        if let Some(hz) = rule.refresh_rate_hz {
-                            acts.push(format!("{hz}Hz"));
-                        }
-                        if let Some(br) = rule.brightness_pct {
-                            acts.push(format!("Bright={br}%"));
-                        }
-                        if let Some(rgb) = rule.rgb_brightness {
-                            acts.push(format!("RGB={rgb}"));
-                        }
-                        if let Some(p) = rule.rgb_profile {
-                            acts.push(format!("RGB P{p}"));
-                        }
-                        if let Some(ref bm) = rule.battery_mode {
-                            acts.push(format!("Bat={bm}"));
-                        }
-                        if let Some(mf) = rule.max_fan {
-                            acts.push(format!("MaxFan={}", if mf { "On" } else { "Off" }));
-                        }
-                        if let Some(mm) = rule.mic_muted {
-                            acts.push(format!("Mic={}", if mm { "Mute" } else { "On" }));
-                        }
-                        if let Some(sm) = rule.speaker_muted {
-                            acts.push(format!("Spk={}", if sm { "Mute" } else { "On" }));
-                        }
-                        if rule.revert_on_exit {
-                            acts.push("Revert".to_owned());
-                        }
-                        ui.label(RichText::new(acts.join(", ")).size(11.5).color(TEXT_MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Delete").clicked() {
-                                remove_idx = Some(i);
-                            }
-                        });
-                    });
-                }
-                if let Some(i) = remove_idx {
-                    self.settings.rules.remove(i);
-                    dirty = true;
-                }
-            }
-        });
-
-        if dirty {
-            self.save_settings();
-        }
-
-        ui.add_space(6.0);
         let mut restart_daemon = false;
-        ui.horizontal(|ui| {
-            if ui.button("Restart Daemon").clicked() {
-                restart_daemon = true;
-            }
-            ui.label(RichText::new(format!("Daemon: {}", self.daemon_status)).color(TEXT_MUTED));
+
+        // Top Automation Master + Daemon Strip
+        let daemon_active = self.daemon_status == "active";
+        let daemon_col = if daemon_active { COLOR_SUCCESS } else { COLOR_WARN };
+        let top_w = (ui.available_width() - 32.0).max(320.0);
+        sensor_card_frame().show(ui, |ui| {
+            ui.set_width(top_w);
+            ui.horizontal(|ui| {
+                icon_badge(ui, "actions", ACCENT, 34.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(text_semibold("Background Automation Engine", 14.0, TEXT_PRIMARY));
+                    ui.label(text_muted("Evaluates AC/battery transitions, persistent Hz, and custom rules via llt-loq-daemon.", 11.5));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toggle_switch(ui, &mut self.settings.automation_enabled).changed() {
+                        dirty = true;
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .button("Restart Daemon")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        restart_daemon = true;
+                    }
+                    ui.add_space(4.0);
+                    pill_badge(ui, &format!("Daemon: {}", self.daemon_status), Some(daemon_col), daemon_col);
+                });
+            });
         });
         if restart_daemon {
             self.run_bg_action(ctx, "Restarting daemon...", || {
@@ -1902,25 +1768,636 @@ impl LltApp {
                 }
             });
         }
+
+        ui.add_space(12.0);
+        section_header(ui, "Quick Presets", Some("One-click bundled hardware actions"));
+        ui.add_space(6.0);
+
+        let mut quick: Option<&'static str> = None;
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.columns(3, |cols| {
+            let presets: [(&'static str, &str, Color32, &str, &str); 3] = [
+                ("battery_saver", "battery", COLOR_SUCCESS, "Battery Saver", "Quiet • 60 Hz • RGB Off"),
+                ("balanced", "gauge", ACCENT, "Balanced Daily", "Balance • 144 Hz"),
+                ("gaming", "actions", COLOR_DANGER, "Gaming Mode", "Performance • 144 Hz • WinLock"),
+            ];
+            for (idx, (key, icon, tint, title, tags)) in presets.into_iter().enumerate() {
+                let cw = (cols[idx].available_width() - 32.0).max(160.0);
+                card_frame().show(&mut cols[idx], |ui| {
+                    ui.set_width(cw);
+                    ui.horizontal(|ui| {
+                        icon_badge(ui, icon, tint, 32.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(text_semibold(title, 13.5, TEXT_PRIMARY));
+                            ui.label(text_muted(tags, 11.0));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(text_semibold("Run", 11.5, TEXT_PRIMARY))
+                                        .fill(with_alpha(tint, 34))
+                                        .stroke(Stroke::new(1.0_f32, with_alpha(tint, 115)))
+                                        .corner_radius(CornerRadius::same(7)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                quick = Some(key);
+                            }
+                        });
+                    });
+                });
+            }
+        });
+        if let Some(q) = quick {
+            self.run_quick_action(q, ctx);
+        }
+
+        ui.add_space(14.0);
+        let avail_hz = self.available_hz();
+        let pm_choices = self.power_choices.clone();
+
+        // 2-column Preferences Grid
+        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.columns(2, |cols| {
+            cols[0].spacing_mut().item_spacing.y = 8.0;
+            cols[1].spacing_mut().item_spacing.y = 8.0;
+
+            section_header(&mut cols[0], "Power & Display Triggers", Some("Automatic AC & battery transitions"));
+
+            control_card_tinted(
+                &mut cols[0],
+                Some("battery"),
+                COLOR_SUCCESS,
+                "When AC Adapter Connected",
+                "Target Hz and power profile on AC or USB-C PD.",
+                215.0,
+                |ui| {
+                    egui::ComboBox::from_id_salt("act_ac_pm")
+                        .width(106.0)
+                        .selected_text(power_mode_label(&self.settings.ac_power_mode))
+                        .show_ui(ui, |ui| {
+                            for m in &pm_choices {
+                                if ui.selectable_label(self.settings.ac_power_mode == *m, power_mode_label(m)).clicked() {
+                                    self.settings.ac_power_mode.clone_from(m);
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("act_ac_hz")
+                        .width(74.0)
+                        .selected_text(format!("{} Hz", self.settings.ac_refresh_rate_hz))
+                        .show_ui(ui, |ui| {
+                            for &hz in &avail_hz {
+                                if ui.selectable_label(self.settings.ac_refresh_rate_hz == hz, format!("{hz} Hz")).clicked() {
+                                    self.settings.ac_refresh_rate_hz = hz;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                },
+            );
+
+            control_card_tinted(
+                &mut cols[0],
+                Some("battery"),
+                COLOR_WARN,
+                "When AC Disconnected",
+                "Target Hz and power profile when running on battery.",
+                215.0,
+                |ui| {
+                    egui::ComboBox::from_id_salt("act_bat_pm")
+                        .width(106.0)
+                        .selected_text(power_mode_label(&self.settings.battery_power_mode))
+                        .show_ui(ui, |ui| {
+                            for m in &pm_choices {
+                                if ui.selectable_label(self.settings.battery_power_mode == *m, power_mode_label(m)).clicked() {
+                                    self.settings.battery_power_mode.clone_from(m);
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("act_bat_hz")
+                        .width(74.0)
+                        .selected_text(format!("{} Hz", self.settings.battery_refresh_rate_hz))
+                        .show_ui(ui, |ui| {
+                            for &hz in &avail_hz {
+                                if ui.selectable_label(self.settings.battery_refresh_rate_hz == hz, format!("{hz} Hz")).clicked() {
+                                    self.settings.battery_refresh_rate_hz = hz;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                },
+            );
+
+            control_card_tinted(
+                &mut cols[0],
+                Some("display"),
+                ACCENT,
+                "Persistent Refresh Rate",
+                "Re-apply saved AC/Battery Hz after login and sleep/wake.",
+                56.0,
+                |ui| {
+                    if toggle_switch(ui, &mut self.settings.persist_refresh_rate).changed() {
+                        dirty = true;
+                    }
+                },
+            );
+
+            control_card_tinted(
+                &mut cols[0],
+                Some("gauge"),
+                COLOR_PURPLE,
+                "Auto-Switch Power Mode",
+                "Apply AC/Battery power modes automatically on plug/unplug.",
+                56.0,
+                |ui| {
+                    if toggle_switch(ui, &mut self.settings.auto_power_mode).changed() {
+                        dirty = true;
+                    }
+                },
+            );
+
+            control_card_tinted(
+                &mut cols[0],
+                Some("sliders"),
+                ACCENT,
+                "Quiet Mode Power Saver Sync",
+                "Keep Fedora tuned-ppd on power-saver when Quiet is active on AC.",
+                56.0,
+                |ui| {
+                    if toggle_switch(ui, &mut self.settings.sync_quiet_power_saver).changed() {
+                        dirty = true;
+                    }
+                },
+            );
+
+            // Right Column: App & OSD Preferences
+            section_header(&mut cols[1], "App & Wayland OSD", Some("Startup behavior & on-screen overlays"));
+
+            let mut next_auto: Option<AutostartMode> = None;
+            control_card_tinted(
+                &mut cols[1],
+                Some("home"),
+                ACCENT,
+                "Run at Startup (Autorun)",
+                "Launch automatically on KDE login (~/.config/autostart).",
+                182.0,
+                |ui| {
+                    egui::ComboBox::from_id_salt("act_autorun")
+                        .width(172.0)
+                        .selected_text(self.autostart.label())
+                        .show_ui(ui, |ui| {
+                            for mode in AutostartMode::ALL {
+                                if ui.selectable_label(self.autostart == mode, mode.label()).clicked() {
+                                    next_auto = Some(mode);
+                                }
+                            }
+                        });
+                },
+            );
+            if let Some(m) = next_auto {
+                match set_autostart_mode(m, None, None, None) {
+                    Ok(msg) => {
+                        self.autostart = m;
+                        self.set_status(msg, true);
+                    }
+                    Err(e) => self.set_status(e, false),
+                }
+            }
+
+            control_card_tinted(
+                &mut cols[1],
+                Some("home"),
+                TEXT_SECONDARY,
+                "Minimize on Close",
+                "Keep tray icon running when closing the window.",
+                56.0,
+                |ui| {
+                    if toggle_switch(ui, &mut self.settings.minimize_to_tray).changed() {
+                        dirty = true;
+                    }
+                },
+            );
+
+            control_card_tinted(
+                &mut cols[1],
+                Some("info"),
+                ACCENT,
+                "On-Screen Notifications (OSD)",
+                "Floating Wayland overlay for Fn+Q, AC, Hz, and toggles.",
+                118.0,
+                |ui| {
+                    if toggle_switch(ui, &mut self.settings.notify_power_mode).changed() {
+                        dirty = true;
+                    }
+                    if ui
+                        .button("Test")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        trigger_osd(&OsdNotification::new(
+                            OsdKind::from_power_mode(&self.power_mode),
+                            power_mode_label(&self.power_mode),
+                            self.settings.osd_position,
+                            self.settings.osd_duration_ms,
+                        ));
+                    }
+                },
+            );
+
+            control_card_tinted(
+                &mut cols[1],
+                Some("display"),
+                TEXT_SECONDARY,
+                "OSD Position & Duration",
+                "Choose where the overlay appears and how long it stays visible.",
+                202.0,
+                |ui| {
+                    let dur_lbl = match self.settings.osd_duration_ms {
+                        0..=1500 => "1.2s",
+                        1501..=2600 => "2.0s",
+                        _ => "3.5s",
+                    };
+                    egui::ComboBox::from_id_salt("osd_dur")
+                        .width(64.0)
+                        .selected_text(dur_lbl)
+                        .show_ui(ui, |ui| {
+                            for (ms, lbl) in [(1200u32, "1.2s"), (2000, "2.0s"), (3500, "3.5s")] {
+                                if ui.selectable_label(self.settings.osd_duration_ms == ms, lbl).clicked() {
+                                    self.settings.osd_duration_ms = ms;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("osd_pos")
+                        .width(120.0)
+                        .selected_text(self.settings.osd_position.label())
+                        .show_ui(ui, |ui| {
+                            for pos in OsdPosition::ALL {
+                                if ui.selectable_label(self.settings.osd_position == pos, pos.label()).clicked() {
+                                    self.settings.osd_position = pos;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                },
+            );
+        });
+
+        ui.add_space(14.0);
+        let rules_w = (ui.available_width() - 32.0).max(320.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width(rules_w);
+            section_header(ui, "Custom Automation Rules", Some("Edge-triggered rules with optional auto-revert"));
+            ui.add_space(8.0);
+
+            let trig_labels = [
+                "Process Running",
+                "Wi-Fi Connected",
+                "On AC Power",
+                "On Battery",
+                "Time Window",
+                "Battery <= %",
+                "External Display",
+                "Lid Closed",
+            ];
+            let tri_labels = ["—", "On", "Off"];
+
+            // Structured recessed rule builder box
+            egui::Frame::new()
+                .fill(BG_INPUT)
+                .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width((rules_w - 28.0).max(260.0));
+                    // Row 1: WHEN trigger
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(text_semibold("WHEN", 11.0, ACCENT));
+                        ui.add(egui::TextEdit::singleline(&mut self.rule_name).desired_width(140.0).hint_text("Rule name"));
+                        egui::ComboBox::from_id_salt("rule_trig_kind")
+                            .width(136.0)
+                            .selected_text(trig_labels[self.rule_trigger_kind.min(7) as usize])
+                            .show_ui(ui, |ui| {
+                                for (i, lbl) in trig_labels.iter().enumerate() {
+                                    ui.selectable_value(&mut self.rule_trigger_kind, i as u8, *lbl);
+                                }
+                            });
+                        match self.rule_trigger_kind {
+                            0 => {
+                                ui.add(egui::TextEdit::singleline(&mut self.rule_trigger_val).desired_width(160.0).hint_text("e.g. Cyberpunk2077.exe"));
+                            }
+                            1 => {
+                                ui.add(egui::TextEdit::singleline(&mut self.rule_trigger_val).desired_width(150.0).hint_text("Wi-Fi SSID"));
+                            }
+                            4 => {
+                                ui.add(egui::TextEdit::singleline(&mut self.rule_start_hhmm).desired_width(58.0).hint_text("22:00"));
+                                ui.label(text_muted("to", 11.5));
+                                ui.add(egui::TextEdit::singleline(&mut self.rule_end_hhmm).desired_width(58.0).hint_text("06:00"));
+                            }
+                            5 => {
+                                ui.add(egui::DragValue::new(&mut self.rule_bat_thresh).range(5..=95).suffix("%"));
+                            }
+                            _ => {}
+                        }
+                        ui.checkbox(&mut self.rule_revert, "Auto-revert on exit");
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Row 2: THEN actions + Add button
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(text_semibold("THEN", 11.0, COLOR_PURPLE));
+                        egui::ComboBox::from_id_salt("rule_pm")
+                            .width(96.0)
+                            .selected_text(if self.rule_power.is_empty() { "Power: —" } else { power_mode_label(&self.rule_power) })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.rule_power, String::new(), "Power: —");
+                                for m in &pm_choices {
+                                    ui.selectable_value(&mut self.rule_power, m.clone(), power_mode_label(m));
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("rule_hz")
+                            .width(74.0)
+                            .selected_text(if self.rule_hz == 0 { "Hz: —".to_owned() } else { format!("{} Hz", self.rule_hz) })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.rule_hz, 0, "Hz: —");
+                                for &hz in &avail_hz {
+                                    ui.selectable_value(&mut self.rule_hz, hz, format!("{hz} Hz"));
+                                }
+                            });
+                        ui.label(text_muted("Bright:", 11.5));
+                        ui.add(egui::DragValue::new(&mut self.rule_bright).range(-1..=100).custom_formatter(|v, _| {
+                            if v < 0.0 { "—".to_owned() } else { format!("{}%", v as i32) }
+                        }));
+                        ui.label(text_muted("RGB:", 11.5));
+                        ui.add(egui::DragValue::new(&mut self.rule_rgb).range(-1..=9).custom_formatter(|v, _| {
+                            if v < 0.0 { "—".to_owned() } else { format!("{}", v as i32) }
+                        }));
+                        egui::ComboBox::from_id_salt("rule_rgb_prof")
+                            .width(82.0)
+                            .selected_text(if self.rule_rgb_prof == 0 { "RGB P: —".to_owned() } else { format!("RGB P{}", self.rule_rgb_prof) })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.rule_rgb_prof, 0, "RGB P: —");
+                                for p in 1..=6u8 {
+                                    ui.selectable_value(&mut self.rule_rgb_prof, p, format!("Profile {p}"));
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("rule_bat_mode")
+                            .width(92.0)
+                            .selected_text(match self.rule_bat_mode.as_str() {
+                                "conservation" => "Bat: 80%",
+                                "normal" => "Bat: Norm",
+                                "rapid" => "Bat: Rapid",
+                                _ => "Bat: —",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.rule_bat_mode, String::new(), "Bat: —");
+                                ui.selectable_value(&mut self.rule_bat_mode, "conservation".to_owned(), "Conservation");
+                                ui.selectable_value(&mut self.rule_bat_mode, "normal".to_owned(), "Normal");
+                                ui.selectable_value(&mut self.rule_bat_mode, "rapid".to_owned(), "Rapid Charge");
+                            });
+                        egui::ComboBox::from_id_salt("rule_mf")
+                            .width(84.0)
+                            .selected_text(format!("MaxFan: {}", tri_labels[self.rule_max_fan.min(2) as usize]))
+                            .show_ui(ui, |ui| {
+                                for (i, l) in tri_labels.iter().enumerate() {
+                                    ui.selectable_value(&mut self.rule_max_fan, i as u8, format!("MaxFan: {l}"));
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("rule_mic")
+                            .width(78.0)
+                            .selected_text(match self.rule_mic_mute { 1 => "Mic: Mute", 2 => "Mic: On", _ => "Mic: —" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.rule_mic_mute, 0, "Mic: —");
+                                ui.selectable_value(&mut self.rule_mic_mute, 1, "Mic: Mute");
+                                ui.selectable_value(&mut self.rule_mic_mute, 2, "Mic: On");
+                            });
+                        egui::ComboBox::from_id_salt("rule_spk")
+                            .width(80.0)
+                            .selected_text(match self.rule_spk_mute { 1 => "Spk: Mute", 2 => "Spk: On", _ => "Spk: —" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.rule_spk_mute, 0, "Spk: —");
+                                ui.selectable_value(&mut self.rule_spk_mute, 1, "Spk: Mute");
+                                ui.selectable_value(&mut self.rule_spk_mute, 2, "Spk: On");
+                            });
+
+                        if ui
+                            .add(primary_button("Add Rule"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            let parse_hhmm = |s: &str| -> Option<u16> {
+                                let (h, m) = s.trim().split_once(':')?;
+                                let hh: u16 = h.parse().ok()?;
+                                let mm: u16 = m.parse().ok()?;
+                                (hh <= 23 && mm <= 59).then_some(hh * 100 + mm)
+                            };
+                            let trigger_res: Result<RuleTrigger, &str> = match self.rule_trigger_kind {
+                                0 => {
+                                    let v = self.rule_trigger_val.trim();
+                                    if v.is_empty() { Err("Enter a process name") } else { Ok(RuleTrigger::ProcessRunning(v.to_owned())) }
+                                }
+                                1 => {
+                                    let v = self.rule_trigger_val.trim();
+                                    if v.is_empty() { Err("Enter a Wi-Fi SSID") } else { Ok(RuleTrigger::WifiConnected(v.to_owned())) }
+                                }
+                                2 => Ok(RuleTrigger::OnAc),
+                                3 => Ok(RuleTrigger::OnBattery),
+                                4 => match (parse_hhmm(&self.rule_start_hhmm), parse_hhmm(&self.rule_end_hhmm)) {
+                                    (Some(s), Some(e)) => Ok(RuleTrigger::TimeWindow { start_hhmm: s, end_hhmm: e }),
+                                    _ => Err("Use HH:MM time format (e.g. 22:00)"),
+                                },
+                                5 => Ok(RuleTrigger::BatteryBelow(self.rule_bat_thresh)),
+                                6 => Ok(RuleTrigger::ExternalDisplayConnected),
+                                _ => Ok(RuleTrigger::LidClosed),
+                            };
+                            let has_action = !self.rule_power.is_empty()
+                                || self.rule_hz > 0
+                                || self.rule_bright >= 0
+                                || self.rule_rgb >= 0
+                                || self.rule_rgb_prof > 0
+                                || !self.rule_bat_mode.is_empty()
+                                || self.rule_max_fan > 0
+                                || self.rule_mic_mute > 0
+                                || self.rule_spk_mute > 0;
+                            match trigger_res {
+                                Err(err) => self.set_status(err, false),
+                                Ok(_) if !has_action => self.set_status("Pick at least one action", false),
+                                Ok(trigger) => {
+                                    let name = if self.rule_name.trim().is_empty() {
+                                        trigger.label()
+                                    } else {
+                                        self.rule_name.trim().to_owned()
+                                    };
+                                    self.settings.rules.push(AutomationRule {
+                                        name,
+                                        enabled: true,
+                                        trigger,
+                                        power_mode: (!self.rule_power.is_empty()).then(|| self.rule_power.clone()),
+                                        refresh_rate_hz: (self.rule_hz > 0).then_some(self.rule_hz),
+                                        brightness_pct: (self.rule_bright >= 0).then_some(self.rule_bright as u8),
+                                        rgb_brightness: (self.rule_rgb >= 0).then_some(self.rule_rgb as u8),
+                                        rgb_profile: (self.rule_rgb_prof > 0).then_some(self.rule_rgb_prof),
+                                        battery_mode: (!self.rule_bat_mode.is_empty()).then(|| self.rule_bat_mode.clone()),
+                                        max_fan: match self.rule_max_fan { 1 => Some(true), 2 => Some(false), _ => None },
+                                        mic_muted: match self.rule_mic_mute { 1 => Some(true), 2 => Some(false), _ => None },
+                                        speaker_muted: match self.rule_spk_mute { 1 => Some(true), 2 => Some(false), _ => None },
+                                        revert_on_exit: self.rule_revert,
+                                    });
+                                    self.rule_name.clear();
+                                    self.rule_trigger_val.clear();
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    });
+                });
+
+            if !self.settings.rules.is_empty() {
+                ui.add_space(8.0);
+                let mut remove_idx: Option<usize> = None;
+                for (i, rule) in self.settings.rules.iter_mut().enumerate() {
+                    egui::Frame::new()
+                        .fill(BG_INPUT)
+                        .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width((rules_w - 24.0).max(260.0));
+                            ui.horizontal_wrapped(|ui| {
+                                if toggle_switch(ui, &mut rule.enabled).changed() {
+                                    dirty = true;
+                                }
+                                ui.label(text_semibold(&rule.name, 13.0, TEXT_PRIMARY));
+                                pill_badge(ui, &rule.trigger.label(), None, ACCENT);
+                                let mut acts = Vec::new();
+                                if let Some(ref pm) = rule.power_mode {
+                                    acts.push(format!("Power={}", power_mode_label(pm)));
+                                }
+                                if let Some(hz) = rule.refresh_rate_hz {
+                                    acts.push(format!("{hz}Hz"));
+                                }
+                                if let Some(br) = rule.brightness_pct {
+                                    acts.push(format!("Bright={br}%"));
+                                }
+                                if let Some(rgb) = rule.rgb_brightness {
+                                    acts.push(format!("RGB={rgb}"));
+                                }
+                                if let Some(p) = rule.rgb_profile {
+                                    acts.push(format!("RGB P{p}"));
+                                }
+                                if let Some(ref bm) = rule.battery_mode {
+                                    acts.push(format!("Bat={bm}"));
+                                }
+                                if let Some(mf) = rule.max_fan {
+                                    acts.push(format!("MaxFan={}", if mf { "On" } else { "Off" }));
+                                }
+                                if let Some(mm) = rule.mic_muted {
+                                    acts.push(format!("Mic={}", if mm { "Mute" } else { "On" }));
+                                }
+                                if let Some(sm) = rule.speaker_muted {
+                                    acts.push(format!("Spk={}", if sm { "Mute" } else { "On" }));
+                                }
+                                ui.label(text_mono(acts.join(" • "), 11.5, TEXT_SECONDARY));
+                                if rule.revert_on_exit {
+                                    pill_badge(ui, "Revert", None, COLOR_PURPLE);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(danger_button("Delete"))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                if let Some(i) = remove_idx {
+                    self.settings.rules.remove(i);
+                    dirty = true;
+                }
+            } else {
+                ui.add_space(8.0);
+                ui.label(text_muted("No custom rules yet. Create one above — e.g. trigger on a game process and auto-revert when closed.", 11.5));
+            }
+        });
+
+        if dirty {
+            self.save_settings();
+        }
     }
 
     fn draw_keyboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Keyboard Backlight").size(24.0).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(&self.rgb_status).size(11.5).color(TEXT_MUTED));
-            });
-        });
-        ui.add_space(6.0);
-
         let mut apply_bright = false;
-        control_card(ui, Some("keyboard"), "Brightness", "Spectrum backlight intensity (0 = Off, 9 = Max).", 230.0, |ui| {
-            ui.label(format!("{}", self.rgb_brightness));
-            let resp = ui.add(egui::Slider::new(&mut self.rgb_brightness, 0..=9).show_value(false));
-            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                apply_bright = true;
-            }
+        let mut trigger_rgb_off = false;
+        let mut next_profile: Option<u8> = None;
+
+        // Top 2-column strip: Brightness + 6 Hardware Profiles
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.columns(2, |cols| {
+            control_card_tinted(
+                &mut cols[0],
+                Some("sun"),
+                COLOR_WARN,
+                "Backlight Brightness",
+                "Spectrum LED intensity (0 = Off, 9 = Max).",
+                235.0,
+                |ui| {
+                    if ui
+                        .button("Off")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        trigger_rgb_off = true;
+                    }
+                    ui.label(text_mono(format!("{}/9", self.rgb_brightness), 12.5, TEXT_PRIMARY));
+                    ui.spacing_mut().slider_width = 124.0;
+                    let resp = ui.add(egui::Slider::new(&mut self.rgb_brightness, 0..=9).show_value(false));
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                        apply_bright = true;
+                    }
+                },
+            );
+
+            control_card_tinted(
+                &mut cols[1],
+                Some("keyboard"),
+                ACCENT,
+                "Hardware Profile",
+                "On-board Spectrum memory slots (Fn+Space).",
+                268.0,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for p in (1..=6u8).rev() {
+                            let active = self.rgb_profile == p;
+                            let lbl = format!("P{p}");
+                            let btn = if active {
+                                primary_button(&lbl)
+                            } else {
+                                egui::Button::new(text_mono(&lbl, 12.0, TEXT_SECONDARY))
+                                    .corner_radius(CornerRadius::same(7))
+                            };
+                            if ui
+                                .add_sized([38.0, 28.0], btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                next_profile = Some(p);
+                            }
+                        }
+                    });
+                },
+            );
         });
+
         if apply_bright {
             if let Some(dev) = self.rgb_dev.clone() {
                 let level = self.rgb_brightness;
@@ -1938,24 +2415,6 @@ impl LltApp {
                 self.set_status("Keyboard HID permission required", false);
             }
         }
-
-        // 6 Profile buttons
-        let mut next_profile: Option<u8> = None;
-        ui.columns(6, |cols| {
-            for p in 1..=6u8 {
-                let active = self.rgb_profile == p;
-                let label = p.to_string();
-                let btn = if active {
-                    primary_button(&label)
-                } else {
-                    egui::Button::new(&label)
-                };
-                let col = &mut cols[(p - 1) as usize];
-                if col.add_sized([col.available_width(), 32.0], btn).clicked() {
-                    next_profile = Some(p);
-                }
-            }
-        });
         if let Some(p) = next_profile {
             if let Some(dev) = self.rgb_dev.clone() {
                 self.run_bg_action(ctx, &format!("Switching RGB profile to {p}..."), move || match set_profile(&dev, p) {
@@ -1973,25 +2432,53 @@ impl LltApp {
             }
         }
 
-        ui.add_space(4.0);
+        ui.add_space(10.0);
+
+        // Glowing 24-Zone Interactive Deck Card
         let mut trigger_reset = false;
-        ui.horizontal_top(|ui| {
-            let canvas_w = (ui.available_width() - 122.0).max(260.0);
-            ui.allocate_ui(Vec2::new(canvas_w, 204.0), |ui| {
-                rgb_24zone_canvas(ui, &self.rgb_zone_colors, &mut self.rgb_selected, &mut self.rgb_drag_state);
+        let deck_w = (ui.available_width() - 32.0).max(320.0);
+        sensor_card_frame().show(ui, |ui| {
+            ui.set_width(deck_w);
+            ui.horizontal(|ui| {
+                ui.label(text_semibold("24-Zone Interactive Deck", 14.0, TEXT_PRIMARY));
+                ui.label(text_muted("Click or drag across columns to select zones", 11.5));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let hid_col = if self.rgb_dev.is_some() { COLOR_SUCCESS } else { COLOR_WARN };
+                    pill_badge(ui, &self.rgb_status, Some(hid_col), hid_col);
+                    ui.add_space(4.0);
+                    pill_badge(ui, &format!("{} / 24 selected", self.rgb_selected.len()), None, ACCENT);
+                });
             });
-            ui.vertical(|ui| {
-                if ui.add_sized([110.0, 30.0], egui::Button::new("Select All")).clicked() {
-                    self.rgb_selected = ZONE_24_KEYCODES.into_iter().collect();
-                }
-                if ui.add_sized([110.0, 30.0], egui::Button::new("Clear")).clicked() {
-                    self.rgb_selected.clear();
-                }
-                if ui.add_sized([110.0, 30.0], egui::Button::new("Reset Default")).clicked() {
-                    trigger_reset = true;
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("{} / 24 zones", self.rgb_selected.len())).size(11.5).color(TEXT_MUTED));
+            ui.add_space(8.0);
+            ui.horizontal_top(|ui| {
+                let canvas_w = (deck_w - 126.0).max(260.0);
+                ui.allocate_ui(Vec2::new(canvas_w, 218.0), |ui| {
+                    rgb_24zone_canvas(ui, &self.rgb_zone_colors, &mut self.rgb_selected, &mut self.rgb_drag_state);
+                });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    if ui
+                        .add_sized([114.0, 32.0], egui::Button::new("Select All"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.rgb_selected = ZONE_24_KEYCODES.into_iter().collect();
+                    }
+                    if ui
+                        .add_sized([114.0, 32.0], egui::Button::new("Clear Selection"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.rgb_selected.clear();
+                    }
+                    if ui
+                        .add_sized([114.0, 32.0], danger_button("Reset Profile"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        trigger_reset = true;
+                    }
+                });
             });
         });
         if trigger_reset {
@@ -2013,25 +2500,27 @@ impl LltApp {
             }
         }
 
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         let mut trigger_apply_single = false;
-        let mut trigger_rgb_off = false;
         let mut trigger_apply_stack = false;
         let mut trigger_load_json = false;
-        let kb_card_w = (ui.available_width() - 32.0).max(300.0);
+        let kb_card_w = (ui.available_width() - 32.0).max(320.0);
         card_frame().show(ui, |ui| {
             ui.set_width(kb_card_w);
-            ui.horizontal(|ui| {
-                ui.label("Effect:");
+            section_header(ui, "Effect & Layer Studio", Some("Configure color effects and multi-zone stacks"));
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text_muted("Effect", 12.0));
                 egui::ComboBox::from_id_salt("rgb_eff")
-                    .width(135.0)
+                    .width(148.0)
                     .selected_text(self.rgb_effect.label())
                     .show_ui(ui, |ui| {
                         for eff in SpectrumEffectType::ALL {
                             ui.selectable_value(&mut self.rgb_effect, eff, eff.label());
                         }
                     });
-                ui.label("Speed:");
+                ui.label(text_muted("Speed", 12.0));
                 ui.add(egui::DragValue::new(&mut self.rgb_speed).range(1..=3));
 
                 if matches!(self.rgb_effect, SpectrumEffectType::RainbowWave | SpectrumEffectType::ColorWave) {
@@ -2040,7 +2529,7 @@ impl LltApp {
                         .find_map(|(k, l)| (*k == self.rgb_direction).then_some(*l))
                         .unwrap_or("Left to Right");
                     egui::ComboBox::from_id_salt("rgb_dir")
-                        .width(108.0)
+                        .width(114.0)
                         .selected_text(dir_lbl)
                         .show_ui(ui, |ui| {
                             for (k, l) in DIRECTIONS {
@@ -2053,7 +2542,7 @@ impl LltApp {
                         .find_map(|(k, l)| (*k == self.rgb_clockwise).then_some(*l))
                         .unwrap_or("Clockwise");
                     egui::ComboBox::from_id_salt("rgb_cw")
-                        .width(116.0)
+                        .width(120.0)
                         .selected_text(cw_lbl)
                         .show_ui(ui, |ui| {
                             for (k, l) in CLOCKWISE_MODES {
@@ -2062,35 +2551,73 @@ impl LltApp {
                         });
                 }
 
-                ui.label("Colors:");
+                ui.label(text_muted("Palette", 12.0));
                 for col in &mut self.rgb_colors {
                     ui.color_edit_button_srgb(col);
                 }
-                if ui.button("+").clicked() {
+                if ui.button("+").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     if self.rgb_colors.len() < 4 {
-                        let defaults = [[76, 194, 255], [255, 80, 140], [92, 230, 140], [255, 196, 60]];
+                        let defaults = [[56, 189, 248], [239, 68, 68], [34, 197, 94], [168, 85, 247]];
                         self.rgb_colors.push(defaults[self.rgb_colors.len() % defaults.len()]);
                     } else {
                         self.set_status("Maximum 4 colors per effect", false);
                     }
                 }
-                if ui.button("-").clicked() && self.rgb_colors.len() > 1 {
+                if ui.button("-").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && self.rgb_colors.len() > 1 {
                     self.rgb_colors.pop();
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(primary_button("Apply Effect")).clicked() {
+                    if ui
+                        .add(primary_button("Apply Effect"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         trigger_apply_single = true;
-                    }
-                    if ui.button("Off").clicked() {
-                        trigger_rgb_off = true;
                     }
                 });
             });
 
+            // Quick curated swatches row
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Add Layer").clicked() {
+                ui.label(text_muted("Quick swatches:", 11.5));
+                let swatches: [(&str, [u8; 3]); 8] = [
+                    ("Legion Cyan", [56, 189, 248]),
+                    ("Launch Blue", [37, 99, 235]),
+                    ("Crimson", [239, 68, 68]),
+                    ("Emerald", [34, 197, 94]),
+                    ("Cyber Purple", [168, 85, 247]),
+                    ("Amber", [245, 158, 11]),
+                    ("Rose", [244, 63, 94]),
+                    ("Pure White", [245, 248, 255]),
+                ];
+                for (name, rgb) in swatches {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::click());
+                    let resp = resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    let stroke = if resp.hovered() {
+                        Stroke::new(1.8_f32, Color32::WHITE)
+                    } else {
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45))
+                    };
+                    ui.painter().rect(r, CornerRadius::same(5), c, stroke, egui::StrokeKind::Inside);
+                    if resp.clicked() {
+                        if let Some(first) = self.rgb_colors.first_mut() {
+                            *first = rgb;
+                        } else {
+                            self.rgb_colors.push(rgb);
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Add Layer").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     if self.rgb_layers.len() < 6 {
                         let layer = self.current_rgb_layer();
                         let label = format!("{} ({}z)", layer.effect_type.label(), layer.keycodes.len());
@@ -2100,14 +2627,14 @@ impl LltApp {
                         self.set_status("Maximum 6 layers per stack", false);
                     }
                 }
-                if ui.button("Apply Stack").clicked() {
+                if ui.button("Apply Stack").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     trigger_apply_stack = true;
                 }
-                if ui.button("Clear Layers").clicked() {
+                if ui.button("Clear Layers").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.rgb_layers.clear();
                     self.set_status("Cleared RGB layers", true);
                 }
-                if ui.button("Save JSON").clicked() {
+                if ui.button("Save JSON").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     let to_save = if self.rgb_layers.is_empty() {
                         vec![self.current_rgb_layer()]
                     } else {
@@ -2118,21 +2645,16 @@ impl LltApp {
                         Err(e) => self.set_status(e, false),
                     }
                 }
-                if ui.button("Load JSON").clicked() {
+                if ui.button("Load JSON").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     trigger_load_json = true;
                 }
-                let layer_summary = if self.rgb_layers.is_empty() {
-                    "Layers: 0 (use Add Layer to combine effects across zones)".to_owned()
+                if self.rgb_layers.is_empty() {
+                    ui.label(text_muted("0 layers stacked (add layers to combine effects across zones)", 11.5));
                 } else {
-                    let parts: Vec<String> = self
-                        .rgb_layers
-                        .iter()
-                        .enumerate()
-                        .map(|(i, l)| format!("{}:{}({}z)", i + 1, l.effect_type.label(), l.keycodes.len()))
-                        .collect();
-                    format!("Layers ({}): {}", self.rgb_layers.len(), parts.join(", "))
-                };
-                ui.label(RichText::new(layer_summary).size(11.5).color(TEXT_MUTED));
+                    for (i, l) in self.rgb_layers.iter().enumerate() {
+                        pill_badge(ui, &format!("{}: {} ({}z)", i + 1, l.effect_type.label(), l.keycodes.len()), None, COLOR_PURPLE);
+                    }
+                }
             });
         });
 
@@ -2233,36 +2755,64 @@ impl LltApp {
     }
 
     fn draw_custom(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new("Custom Mode").size(24.0).strong());
-        ui.add_space(6.0);
+        let custom_w = (ui.available_width() - 32.0).max(320.0);
 
-        let custom_w = (ui.available_width() - 32.0).max(300.0);
+        // Card 1: Power & Thermal Limits (WMI)
         card_frame().show(ui, |ui| {
             ui.set_width(custom_w);
-            ui.label(RichText::new("Power & Thermal Limits (lenovo-wmi-other)").size(14.0).strong());
-            ui.label(RichText::new("Only sliders you change are written, clamped strictly to BIOS hardware bounds.").size(11.5).color(TEXT_MUTED));
-            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                icon_badge(ui, "sliders", COLOR_PURPLE, 30.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(text_semibold("Power & Thermal Limits", 14.5, TEXT_PRIMARY));
+                    ui.label(text_muted("lenovo-wmi-other — only modified sliders are written, clamped to BIOS bounds.", 11.5));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.wmi_dirty.is_empty() {
+                        pill_badge(ui, &format!("{} modified", self.wmi_dirty.len()), Some(COLOR_WARN), COLOR_WARN);
+                    }
+                });
+            });
+            ui.add_space(10.0);
 
-            egui::Grid::new("wmi_grid").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("wmi_grid").num_columns(3).min_col_width(140.0).spacing([18.0, 8.0]).show(ui, |ui| {
                 for lim in &self.wmi_limits {
                     let val = self.wmi_values.entry(lim.key.to_owned()).or_insert(lim.default_value);
-                    ui.label(format!("{} ({}-{} {}):", lim.label, lim.min_value, lim.max_value, lim.unit));
-                    ui.spacing_mut().slider_width = 240.0;
+                    let is_dirty = self.wmi_dirty.contains(lim.key);
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(290.0);
+                        ui.label(text_semibold(lim.label, 12.5, TEXT_PRIMARY));
+                        ui.label(text_mono(format!("({}–{} {})", lim.min_value, lim.max_value, lim.unit), 11.0, TEXT_MUTED));
+                    });
+                    ui.spacing_mut().slider_width = 290.0;
                     if ui
                         .add(egui::Slider::new(val, lim.min_value..=lim.max_value).step_by(lim.step as f64).show_value(false))
                         .changed()
                     {
                         self.wmi_dirty.insert(lim.key.to_owned());
                     }
-                    let suffix = if lim.current.is_none() && !self.wmi_dirty.contains(lim.key) { " (default)" } else { "" };
-                    ui.label(format!("{} {}{}", *val, lim.unit, suffix));
+                    let suffix = if is_dirty {
+                        " • edited"
+                    } else if lim.current.is_none() {
+                        " (default)"
+                    } else {
+                        ""
+                    };
+                    let val_col = if is_dirty { ACCENT } else { TEXT_PRIMARY };
+                    ui.label(text_mono(format!("{} {}{}", *val, lim.unit, suffix), 12.5, val_col));
                     ui.end_row();
                 }
             });
 
+            ui.add_space(10.0);
+            ui.separator();
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.add(primary_button("Apply Custom Limits")).clicked() {
+                if ui
+                    .add(primary_button("Apply Custom Limits"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     if self.wmi_dirty.is_empty() {
                         self.run_bg_action(ctx, "Switching to Custom Mode...", || {
                             let (ok, msg) = set_power_mode("custom", false);
@@ -2291,8 +2841,9 @@ impl LltApp {
                         });
                     }
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.preset_name).desired_width(130.0).hint_text("Preset name"));
-                if ui.button("Save Preset").clicked() {
+                ui.add_space(8.0);
+                ui.add(egui::TextEdit::singleline(&mut self.preset_name).desired_width(136.0).hint_text("Preset name"));
+                if ui.button("Save Preset").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     let name = self.preset_name.trim().to_owned();
                     if name.is_empty() {
                         self.set_status("Enter a preset name first", false);
@@ -2306,14 +2857,14 @@ impl LltApp {
                     }
                 }
                 egui::ComboBox::from_id_salt("preset_cb")
-                    .width(120.0)
+                    .width(124.0)
                     .selected_text(if self.selected_preset.is_empty() { "Presets" } else { &self.selected_preset })
                     .show_ui(ui, |ui| {
                         for name in self.settings.custom_presets.keys() {
                             ui.selectable_value(&mut self.selected_preset, name.clone(), name);
                         }
                     });
-                if ui.button("Load").clicked()
+                if ui.button("Load").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                     && let Some(preset) = self.settings.custom_presets.get(&self.selected_preset).cloned()
                 {
                     for (k, v) in preset {
@@ -2322,7 +2873,7 @@ impl LltApp {
                     }
                     self.set_status(format!("Loaded preset '{}' (click Apply to write)", self.selected_preset), true);
                 }
-                if ui.button("Delete").clicked()
+                if ui.add(danger_button("Delete")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                     && !self.selected_preset.is_empty()
                     && self.settings.custom_presets.contains_key(&self.selected_preset)
                 {
@@ -2336,63 +2887,80 @@ impl LltApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         let fan_max = self.fan_max_rpm.max(1);
-        card_frame().show(ui, |ui| {
+
+        // Card 2: 10-Point Fan Curve + Live Graph
+        sensor_card_frame().show(ui, |ui| {
             ui.set_width(custom_w);
-            ui.label(RichText::new("10-Point Fan Curve (legion_hwmon)").size(14.0).strong());
-            ui.label(
-                RichText::new(format!(
-                    "PWM 0..255 maps linearly to 0..{fan_max} RPM in legion_laptop (physical LOQ fans peak around ~5000 RPM)."
-                ))
-                .size(11.5)
-                .color(TEXT_MUTED),
-            );
-            ui.add_space(6.0);
-            egui::Grid::new("fan_curve_grid").num_columns(5).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
-                ui.label(RichText::new("Point").strong());
-                ui.label(RichText::new("CPU (°C)").strong());
-                ui.label(RichText::new("GPU (°C)").strong());
-                ui.label(RichText::new("Fan 1 (PWM / ~RPM)").strong());
-                ui.label(RichText::new("Fan 2 (PWM / ~RPM)").strong());
+            ui.horizontal(|ui| {
+                icon_badge(ui, "fan", ACCENT, 30.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(text_semibold("10-Point Fan Curve", 14.5, TEXT_PRIMARY));
+                    ui.label(text_muted(
+                        format!("legion_hwmon — PWM 0..255 maps linearly to 0..{fan_max} RPM (LOQ physical peak ~5000 RPM)."),
+                        11.5,
+                    ));
+                });
+            });
+            ui.add_space(10.0);
+
+            // Live Fan Curve Visualizer
+            fan_curve_chart(ui, &self.fan_curve, fan_max);
+
+            ui.add_space(10.0);
+            egui::Grid::new("fan_curve_grid").num_columns(5).spacing([18.0, 5.0]).striped(true).show(ui, |ui| {
+                ui.label(text_semibold("Point", 12.0, TEXT_SECONDARY));
+                ui.label(text_semibold("CPU (°C)", 12.0, ACCENT));
+                ui.label(text_semibold("GPU (°C)", 12.0, COLOR_PURPLE));
+                ui.label(text_semibold("Fan 1 (PWM / ~RPM)", 12.0, ACCENT));
+                ui.label(text_semibold("Fan 2 (PWM / ~RPM)", 12.0, COLOR_PURPLE));
                 ui.end_row();
 
                 for pt in &mut self.fan_curve {
                     let mut gpu_t = pt.gpu_temp_c.unwrap_or(pt.temp_c);
                     let rpm1 = (pt.fan1_rpm * fan_max + 127) / 255;
                     let rpm2 = (pt.fan2_rpm * fan_max + 127) / 255;
-                    ui.label(format!("#{}", pt.index));
-                    ui.add(egui::DragValue::new(&mut pt.temp_c).range(0..=110));
-                    if ui.add(egui::DragValue::new(&mut gpu_t).range(0..=110)).changed() {
+                    ui.label(text_mono(format!("#{:02}", pt.index), 12.0, TEXT_MUTED));
+                    ui.add(egui::DragValue::new(&mut pt.temp_c).range(0..=110).suffix("°C"));
+                    if ui.add(egui::DragValue::new(&mut gpu_t).range(0..=110).suffix("°C")).changed() {
                         pt.gpu_temp_c = Some(gpu_t);
                     }
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut pt.fan1_rpm).range(0..=255).speed(1));
-                        ui.label(RichText::new(format!("~{rpm1} RPM")).size(11.0).color(TEXT_MUTED));
+                        ui.label(text_mono(format!("~{rpm1} RPM"), 11.0, TEXT_MUTED));
                     });
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut pt.fan2_rpm).range(0..=255).speed(1));
-                        ui.label(RichText::new(format!("~{rpm2} RPM")).size(11.0).color(TEXT_MUTED));
+                        ui.label(text_mono(format!("~{rpm2} RPM"), 11.0, TEXT_MUTED));
                     });
                     ui.end_row();
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Reload from EC").clicked() {
+                if ui.add(primary_button("Apply Fan Curve")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let pts = self.fan_curve.clone();
+                    self.run_bg_action(ctx, "Applying fan curve...", move || {
+                        let (ok, msg) = set_fan_curve(&pts);
+                        ActionOutcome::simple(ok, msg)
+                    });
+                }
+                if ui.button("Reload from EC").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.fan_curve = read_fan_curve(&self.paths);
                     self.set_status("Reloaded fan curve from EC", true);
                 }
                 egui::ComboBox::from_id_salt("fan_reset_mode")
-                    .width(108.0)
+                    .width(114.0)
                     .selected_text(power_mode_label(&self.fan_reset_mode))
                     .show_ui(ui, |ui| {
                         for m in ["low-power", "balanced", "performance", "custom"] {
                             ui.selectable_value(&mut self.fan_reset_mode, m.to_owned(), power_mode_label(m));
                         }
                     });
-                if ui.button("Reset to Defaults").clicked() {
+                if ui.button("Reset to Defaults").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     let target_mode = self.fan_reset_mode.clone();
                     self.run_bg_action(ctx, "Resetting fan curve to defaults...", move || {
                         let (ok, msg) = reset_fan_curve_defaults(&target_mode);
@@ -2404,57 +2972,63 @@ impl LltApp {
                         }
                     });
                 }
-                if ui.add(primary_button("Apply Fan Curve")).clicked() {
-                    let pts = self.fan_curve.clone();
-                    self.run_bg_action(ctx, "Applying fan curve...", move || {
-                        let (ok, msg) = set_fan_curve(&pts);
-                        ActionOutcome::simple(ok, msg)
-                    });
-                }
             });
         });
 
+        // Card 3: Discrete GPU Overclock
         if self.gpu_oc.supported {
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             let mut apply_oc: Option<(bool, i32, i32)> = None;
             card_frame().show(ui, |ui| {
                 ui.set_width(custom_w);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Discrete GPU Overclock (BIOS + NVML)").size(14.0).strong());
+                    icon_badge(ui, "gpu", COLOR_ORANGE, 30.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(text_semibold("Discrete GPU Overclock", 14.5, TEXT_PRIMARY));
+                        ui.label(text_muted("Lenovo BIOS gpu_oc + NVIDIA NVML clock offsets (clamped safely to hardware limits).", 11.5));
+                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let badge = if self.gpu_oc.enabled {
-                            format!("Active ({:+} / {:+} MHz)", self.gpu_oc.core_offset_mhz, self.gpu_oc.mem_offset_mhz)
+                        if self.gpu_oc.enabled {
+                            pill_badge(
+                                ui,
+                                &format!("Active ({:+} / {:+} MHz)", self.gpu_oc.core_offset_mhz, self.gpu_oc.mem_offset_mhz),
+                                Some(COLOR_ORANGE),
+                                COLOR_ORANGE,
+                            );
                         } else {
-                            "Disabled".to_owned()
-                        };
-                        ui.label(RichText::new(badge).size(11.5).color(TEXT_MUTED));
+                            pill_badge(ui, "Stock Clocks", Some(TEXT_MUTED), TEXT_MUTED);
+                        }
                     });
                 });
-                ui.label(
-                    RichText::new("Applies Lenovo BIOS gpu_oc flag and NVIDIA NVML clock offsets (clamped safely to hardware limits).")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(6.0);
-                egui::Grid::new("gpu_oc_grid").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
-                    ui.label(format!("Core Clock Offset ({GPU_OC_CORE_MIN}..+{GPU_OC_CORE_MAX} MHz):"));
-                    ui.spacing_mut().slider_width = 240.0;
+                ui.add_space(10.0);
+                egui::Grid::new("gpu_oc_grid").num_columns(3).min_col_width(140.0).spacing([18.0, 8.0]).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(290.0);
+                        ui.label(text_semibold("Core Clock Offset", 12.5, TEXT_PRIMARY));
+                        ui.label(text_mono(format!("({GPU_OC_CORE_MIN}..+{GPU_OC_CORE_MAX} MHz)"), 11.0, TEXT_MUTED));
+                    });
+                    ui.spacing_mut().slider_width = 290.0;
                     ui.add(egui::Slider::new(&mut self.gpu_oc_core_mhz, GPU_OC_CORE_MIN..=GPU_OC_CORE_MAX).show_value(false));
-                    ui.label(format!("{:+} MHz", self.gpu_oc_core_mhz));
+                    ui.label(text_mono(format!("{:+} MHz", self.gpu_oc_core_mhz), 12.5, COLOR_ORANGE));
                     ui.end_row();
 
-                    ui.label(format!("VRAM Clock Offset ({GPU_OC_MEM_MIN}..+{GPU_OC_MEM_MAX} MHz):"));
-                    ui.spacing_mut().slider_width = 240.0;
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(290.0);
+                        ui.label(text_semibold("VRAM Clock Offset", 12.5, TEXT_PRIMARY));
+                        ui.label(text_mono(format!("({GPU_OC_MEM_MIN}..+{GPU_OC_MEM_MAX} MHz)"), 11.0, TEXT_MUTED));
+                    });
+                    ui.spacing_mut().slider_width = 290.0;
                     ui.add(egui::Slider::new(&mut self.gpu_oc_mem_mhz, GPU_OC_MEM_MIN..=GPU_OC_MEM_MAX).show_value(false));
-                    ui.label(format!("{:+} MHz", self.gpu_oc_mem_mhz));
+                    ui.label(text_mono(format!("{:+} MHz", self.gpu_oc_mem_mhz), 12.5, COLOR_ORANGE));
                     ui.end_row();
                 });
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(primary_button("Apply GPU OC")).clicked() {
+                    if ui.add(primary_button("Apply GPU OC")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         apply_oc = Some((true, self.gpu_oc_core_mhz, self.gpu_oc_mem_mhz));
                     }
-                    if ui.button("Disable / Reset 0 MHz").clicked() {
+                    if ui.button("Disable / Reset 0 MHz").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.gpu_oc_core_mhz = 0;
                         self.gpu_oc_mem_mhz = 0;
                         apply_oc = Some((false, 0, 0));
@@ -2478,12 +3052,14 @@ impl LltApp {
             }
         }
 
-        ui.add_space(8.0);
+        // Card 4: Max Fan (Full Speed)
+        ui.add_space(12.0);
         let mut mf = self.max_fan.unwrap_or(false);
         let mut mf_changed = false;
-        control_card(
+        control_card_tinted(
             ui,
             Some("fan"),
+            if mf { COLOR_DANGER } else { COLOR_WARN },
             "Max Fan (Full Speed)",
             "Run both fans at 100% via WMI3 (switches to Custom Mode for EC 0x5508 safety).",
             56.0,
@@ -2509,18 +3085,52 @@ impl LltApp {
     }
 
     fn draw_about(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("About").size(24.0).strong());
+        let hero_w = (ui.available_width() - 32.0).max(320.0);
+        sensor_card_frame().show(ui, |ui| {
+            ui.set_width(hero_w);
+            ui.horizontal(|ui| {
+                if let Some(ref tex) = self.logo_tex {
+                    ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(56.0)));
+                    ui.add_space(12.0);
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.label(text_semibold("Lenovo Legion Toolkit", 20.0, TEXT_PRIMARY));
+                        pill_badge(ui, &format!("v{VERSION}-loq"), Some(ACCENT), ACCENT);
+                        pill_badge(ui, "GPL-3.0", None, COLOR_SUCCESS);
+                        pill_badge(ui, "Pure Rust + egui", None, COLOR_PURPLE);
+                    });
+                    ui.label(text_muted(
+                        "Native Linux hardware control center tailored for Lenovo LOQ laptops — thermal modes, fan curves, 24-zone Spectrum RGB, Wayland OSD, and automation.",
+                        12.5,
+                    ));
+                });
+            });
+        });
+
+        ui.add_space(14.0);
+        section_header(ui, "System Diagnostics", Some("Detected hardware, firmware, and runtime status"));
         ui.add_space(6.0);
-        for (title, sub, val) in [
-            ("Device", "Detected Lenovo chassis and DMI model", format!("{} ({})", self.machine.model, self.machine.product_name)),
-            ("BIOS", "System firmware revision", self.machine.bios.clone()),
-            ("Kernel", "Running Linux kernel release", self.machine.kernel.clone()),
-            ("legion_laptop", "LenovoLegionLinux DKMS kernel driver", self.machine.legion_module.clone()),
-            ("Version", "Pure Rust + egui edition of Lenovo Legion Toolkit (LOQ)", format!("{VERSION}-loq (GPL-3.0)")),
-        ] {
-            kv_row_card(ui, title, sub, &val);
-            ui.add_space(4.0);
-        }
+
+        let dev_str = format!("{} ({})", self.machine.model, self.machine.product_name);
+        let daemon_col = if self.daemon_status == "active" { COLOR_SUCCESS } else { COLOR_WARN };
+        let rgb_col = if self.rgb_dev.is_some() { COLOR_SUCCESS } else { COLOR_WARN };
+
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.columns(2, |cols| {
+            cols[0].spacing_mut().item_spacing.y = 8.0;
+            cols[1].spacing_mut().item_spacing.y = 8.0;
+
+            metric_tile_card(&mut cols[0], "home", ACCENT, "Device Model", &dev_str, "Detected Lenovo chassis and DMI product name");
+            metric_tile_card(&mut cols[1], "chip", COLOR_PURPLE, "BIOS Firmware", &self.machine.bios, "Installed system UEFI firmware revision");
+
+            metric_tile_card(&mut cols[0], "sliders", COLOR_SUCCESS, "Linux Kernel", &self.machine.kernel, "Active running Linux kernel release");
+            metric_tile_card(&mut cols[1], "shield", ACCENT, "Kernel Driver", &self.machine.legion_module, "LenovoLegionLinux DKMS EC/WMI module");
+
+            metric_tile_card(&mut cols[0], "actions", daemon_col, "Background Daemon", &self.daemon_status, "systemd user service llt-loq-daemon.service");
+            metric_tile_card(&mut cols[1], "keyboard", rgb_col, "Spectrum RGB HID", &self.rgb_status, "ITE 8295 / 048d:c693 hidraw interface");
+        });
     }
 
     fn draw_dgpu_modal(&mut self, ctx: &egui::Context) {
@@ -2535,56 +3145,77 @@ impl LltApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([500.0, 340.0])
+            .default_size([540.0, 360.0])
             .show(ctx, |ui| {
-                let state_txt = match self.gpu.state {
-                    GpuState::Active => format!(
-                        "Active ({}) — {:.1} W, {}°C",
-                        self.gpu.pstate,
-                        self.gpu.power_w.unwrap_or(0.0),
-                        self.gpu.temp_c.unwrap_or(0)
+                let (dot_col, state_txt) = match self.gpu.state {
+                    GpuState::Active => (
+                        COLOR_SUCCESS,
+                        format!(
+                            "Active ({}) — {:.1} W, {}°C",
+                            self.gpu.pstate,
+                            self.gpu.power_w.unwrap_or(0.0),
+                            self.gpu.temp_c.unwrap_or(0)
+                        ),
                     ),
-                    GpuState::Sleeping => "Powered Off (D3cold, 0 W)".to_owned(),
-                    GpuState::Unavailable => "Unavailable".to_owned(),
+                    GpuState::Sleeping => (COLOR_SUCCESS, "Powered Off (D3cold, 0 W)".to_owned()),
+                    GpuState::Unavailable => (TEXT_MUTED, "Unavailable".to_owned()),
                 };
-                ui.label(RichText::new(&self.gpu.name).strong().size(14.0));
-                ui.label(format!("State: {state_txt}"));
-                ui.label(format!("Runtime D3 (RTD3): {}", self.gpu.rtd3_status));
-                ui.add_space(8.0);
-
-                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                    egui::Grid::new("dgpu_proc_grid").num_columns(4).spacing([14.0, 4.0]).striped(true).show(ui, |ui| {
-                        ui.label(RichText::new("PID").strong());
-                        ui.label(RichText::new("Process").strong());
-                        ui.label(RichText::new("VRAM").strong());
-                        ui.label(RichText::new("Protection").strong());
-                        ui.end_row();
-
-                        for p in &self.gpu.process_entries {
-                            ui.label(p.pid.to_string());
-                            ui.label(&p.name);
-                            ui.label(p.memory_mb.map_or_else(|| "—".to_owned(), |m| format!("{m} MiB")));
-                            ui.label(if p.protected { "Protected (session)" } else { "User app (killable)" });
-                            ui.end_row();
-                        }
+                ui.horizontal(|ui| {
+                    icon_badge(ui, "gpu", COLOR_PURPLE, 30.0);
+                    ui.vertical(|ui| {
+                        ui.label(text_semibold(&self.gpu.name, 14.5, TEXT_PRIMARY));
+                        ui.label(text_muted(format!("Runtime D3 (RTD3): {}", self.gpu.rtd3_status), 11.5));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        pill_badge(ui, &state_txt, Some(dot_col), dot_col);
                     });
                 });
+                ui.add_space(10.0);
 
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Protected session processes (kwin_wayland, Xwayland, plasmashell) are never killed. Use Hybrid-iGPU Only + reboot for 0 W dGPU.")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
+                egui::Frame::new()
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
+                            if self.gpu.process_entries.is_empty() {
+                                ui.label(text_muted("No active processes holding the discrete GPU.", 12.0));
+                            } else {
+                                egui::Grid::new("dgpu_proc_grid").num_columns(4).spacing([16.0, 5.0]).striped(true).show(ui, |ui| {
+                                    ui.label(text_semibold("PID", 11.5, TEXT_SECONDARY));
+                                    ui.label(text_semibold("Process", 11.5, TEXT_SECONDARY));
+                                    ui.label(text_semibold("VRAM", 11.5, TEXT_SECONDARY));
+                                    ui.label(text_semibold("Protection", 11.5, TEXT_SECONDARY));
+                                    ui.end_row();
+
+                                    for p in &self.gpu.process_entries {
+                                        ui.label(text_mono(p.pid.to_string(), 11.5, TEXT_MUTED));
+                                        ui.label(text_semibold(&p.name, 11.5, TEXT_PRIMARY));
+                                        ui.label(text_mono(p.memory_mb.map_or_else(|| "—".to_owned(), |m| format!("{m} MiB")), 11.5, ACCENT));
+                                        ui.label(text_muted(if p.protected { "Protected (session)" } else { "User app (killable)" }, 11.5));
+                                        ui.end_row();
+                                    }
+                                });
+                            }
+                        });
+                    });
+
                 ui.add_space(8.0);
+                ui.label(text_muted(
+                    "Protected session processes (kwin_wayland, Xwayland, plasmashell) are never killed. Use Hybrid-iGPU Only + reboot for 0 W dGPU.",
+                    11.0,
+                ));
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(self.gpu.state == GpuState::Active, primary_button("Kill User Apps"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
                         do_kill = true;
                     }
-                    if ui.button("Switch to Hybrid-iGPU Only").clicked() {
+                    if ui.button("Switch to Hybrid-iGPU Only").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         do_igpu = true;
                     }
                 });
@@ -2715,64 +3346,146 @@ impl eframe::App for LltApp {
         };
         ctx.request_repaint_after(next_wakeup);
 
-        // Left Navigation Rail with monochrome vector icons
+        let pm_col = power_mode_color(&self.power_mode);
+        let pm_lbl = power_mode_label(&self.power_mode);
+        let bat_pct = self.battery.percent.unwrap_or(0);
+        let bat_col = battery_color(bat_pct, self.battery.ac_online);
+        let bat_pill = format!(
+            "{} • {}",
+            self.battery.percent.map_or_else(|| "—%".to_owned(), |v| format!("{v}%")),
+            if self.battery.ac_online { "AC" } else { "BAT" }
+        );
+
+        // Sleek 196px Obsidian Navigation Rail
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(92.0)
-            .frame(egui::Frame::new().fill(BG_SIDEBAR).inner_margin(egui::Margin::symmetric(8, 12)))
+            .exact_width(196.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                    .inner_margin(egui::Margin::symmetric(12, 14)),
+            )
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
+                // Brand Header
+                ui.horizontal(|ui| {
                     if let Some(ref tex) = self.logo_tex {
-                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(34.0, 34.0)));
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(30.0)));
                     }
-                    ui.add_space(12.0);
-                    for (p, icon, label) in Page::TOP {
-                        if nav_button(ui, icon, label, self.page == p).clicked() {
-                            self.page = p;
-                            match p {
-                                Page::Actions => {
-                                    self.settings = Settings::load(None);
-                                    self.autostart = get_autostart_mode(None);
-                                    self.spawn_async_bundle_refresh(ctx);
-                                }
-                                Page::Keyboard => self.spawn_async_bundle_refresh(ctx),
-                                Page::Custom => self.refresh_custom_page(),
-                                _ => {}
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(text_semibold("LEGION LOQ", 13.5, TEXT_PRIMARY));
+                        ui.label(text_muted("Linux Control Center", 10.5));
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (p, icon, label) in Page::TOP {
+                    if nav_button(ui, icon, label, self.page == p).clicked() {
+                        self.page = p;
+                        match p {
+                            Page::Actions => {
+                                self.settings = Settings::load(None);
+                                self.autostart = get_autostart_mode(None);
+                                self.spawn_async_bundle_refresh(ctx);
                             }
+                            Page::Keyboard => self.spawn_async_bundle_refresh(ctx),
+                            Page::Custom => self.refresh_custom_page(),
+                            _ => {}
                         }
                     }
-                });
+                }
 
-                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                // Bottom pinned: About + Ambient Live System Status Mini-Card
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     if nav_button(ui, "info", "About", self.page == Page::About).clicked() {
                         self.page = Page::About;
                     }
+                    ui.add_space(4.0);
+
+                    egui::Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(150.0, 40.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    ui.horizontal(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                        ui.painter().circle_filled(r.center(), 3.4, pm_col);
+                                        ui.label(text_semibold(pm_lbl, 11.5, TEXT_PRIMARY));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                        ui.painter().circle_filled(r.center(), 3.4, bat_col);
+                                        ui.label(text_mono(&bat_pill, 11.0, TEXT_SECONDARY));
+                                    });
+                                },
+                            );
+                        });
                 });
             });
 
-        // Main Content Panel
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(egui::Margin::symmetric(18, 10)))
+        // Clean Bottom Status Bar
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(30.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                    .inner_margin(egui::Margin::symmetric(18, 5)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let status_col = if self.status_ok { TEXT_MUTED } else { Color32::from_rgb(0xF8, 0x71, 0x71) };
-                    ui.label(RichText::new(&self.status_text).size(11.5).color(status_col));
+                    let st_col = if self.status_ok { COLOR_SUCCESS } else { COLOR_DANGER };
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.3, st_col);
+                    ui.label(
+                        RichText::new(&self.status_text)
+                            .size(11.5)
+                            .color(if self.status_ok { TEXT_SECONDARY } else { COLOR_DANGER }),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(0x2B, 0x2B, 0x2B))
-                            .stroke(Stroke::new(1.0_f32, BORDER_CARD))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(10, 3))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(&self.machine.model).size(11.5).strong());
-                            });
+                        ui.label(text_mono(format!("v{VERSION}-loq"), 11.0, TEXT_MUTED));
+                        ui.label(text_muted("•", 11.0));
+                        let d_col = if self.daemon_status == "active" { COLOR_SUCCESS } else { COLOR_WARN };
+                        ui.label(text_mono(format!("daemon: {}", self.daemon_status), 11.0, d_col));
                     });
                 });
-                ui.add_space(6.0);
+            });
+
+        // Main Content Canvas
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(egui::Margin::symmetric(22, 16)))
+            .show(ctx, |ui| {
+                // Consistent Top Page Header with Live Status Pills
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(text_semibold(self.page.title(), 21.0, TEXT_PRIMARY));
+                        ui.label(text_muted(self.page.subtitle(), 12.0));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        pill_badge(ui, &self.machine.model, None, TEXT_SECONDARY);
+                        pill_badge(ui, &bat_pill, Some(bat_col), bat_col);
+                        pill_badge(ui, pm_lbl, Some(pm_col), pm_col);
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(12.0);
 
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
                     Page::Dashboard => self.draw_dashboard(ui, ctx),
-                    Page::Battery => self.draw_battery(ui),
+                    Page::Battery => self.draw_battery(ui, ctx),
                     Page::Actions => self.draw_actions(ui, ctx),
                     Page::Keyboard => self.draw_keyboard(ui, ctx),
                     Page::Custom => self.draw_custom(ui, ctx),
@@ -2797,8 +3510,8 @@ fn run_window(initial_page: Page) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("llt-loq")
         .with_title(format!("Lenovo Legion Toolkit {VERSION}-loq"))
-        .with_inner_size([1240.0, 860.0])
-        .with_min_inner_size([960.0, 640.0]);
+        .with_inner_size([1280.0, 860.0])
+        .with_min_inner_size([1020.0, 660.0]);
     if let Some(icon) = win_icon {
         viewport = viewport.with_icon(icon);
     }
