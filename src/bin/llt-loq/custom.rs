@@ -10,8 +10,17 @@ impl LltApp {
         ui.add_space(4.0);
         panel_frame().show(ui, |ui| {
             ui.set_width(custom_w);
+            let any_writable = self.wmi_limits.iter().any(|l| l.writable);
+            let uses_legion = self.wmi_limits.iter().any(|l| l.backend == "legion_laptop");
+            let limits_subtitle = if uses_legion {
+                "legion_laptop WMI3 (BIOS bounds from lenovo-wmi-other) — only modified sliders are written."
+            } else if any_writable {
+                "lenovo-wmi-other — only modified sliders are written, clamped to BIOS bounds."
+            } else {
+                "Unavailable: legion_laptop holds Gamezone WMI GUID without ACCESS_METHOD_WMI3 enabled for this model."
+            };
             ui.horizontal(|ui| {
-                ui.label(text_muted("lenovo-wmi-other — only modified sliders are written, clamped to BIOS bounds.", 11.5));
+                ui.label(text_muted(limits_subtitle, 11.5));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !self.wmi_dirty.is_empty() {
                         status_indicator(ui, COLOR_WARN, &format!("{} modified", self.wmi_dirty.len()));
@@ -26,24 +35,35 @@ impl LltApp {
                     let is_dirty = self.wmi_dirty.contains(lim.key);
                     ui.horizontal(|ui| {
                         ui.set_min_width(290.0);
-                        ui.label(text_semibold(lim.label, 12.5, TEXT_PRIMARY));
+                        ui.label(text_semibold(lim.label, 12.5, if lim.writable { TEXT_PRIMARY } else { TEXT_MUTED }));
                         ui.label(text_mono(format!("({}–{} {})", lim.min_value, lim.max_value, lim.unit), 11.0, TEXT_MUTED));
                     });
                     ui.spacing_mut().slider_width = 290.0;
                     if ui
-                        .add(egui::Slider::new(val, lim.min_value..=lim.max_value).step_by(lim.step as f64).show_value(false))
+                        .add_enabled(
+                            lim.writable,
+                            egui::Slider::new(val, lim.min_value..=lim.max_value).step_by(lim.step as f64).show_value(false),
+                        )
                         .changed()
                     {
                         self.wmi_dirty.insert(lim.key.to_owned());
                     }
-                    let suffix = if is_dirty {
+                    let suffix = if !lim.writable {
+                        " (N/A)"
+                    } else if is_dirty {
                         " *"
                     } else if lim.current.is_none() {
                         " (default)"
                     } else {
                         ""
                     };
-                    let val_col = if is_dirty { ACCENT } else { TEXT_PRIMARY };
+                    let val_col = if !lim.writable {
+                        TEXT_MUTED
+                    } else if is_dirty {
+                        ACCENT
+                    } else {
+                        TEXT_PRIMARY
+                    };
                     ui.label(text_mono(format!("{} {}{}", *val, lim.unit, suffix), 12.0, val_col));
                     ui.end_row();
                 }
@@ -118,9 +138,17 @@ impl LltApp {
                 if ui.button("Load").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                     && let Some(preset) = self.settings.custom_presets.get(&self.selected_preset).cloned()
                 {
+                    let writable_keys: std::collections::BTreeSet<&str> = self
+                        .wmi_limits
+                        .iter()
+                        .filter(|l| l.writable)
+                        .map(|l| l.key)
+                        .collect();
                     for (k, v) in preset {
-                        self.wmi_values.insert(k.clone(), v);
-                        self.wmi_dirty.insert(k);
+                        if writable_keys.contains(k.as_str()) {
+                            self.wmi_values.insert(k.clone(), v);
+                            self.wmi_dirty.insert(k);
+                        }
                     }
                     self.set_status(format!("Loaded preset '{}' (click Apply to write)", self.selected_preset), true);
                 }

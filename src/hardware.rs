@@ -64,6 +64,33 @@ pub const WMI_LIMIT_LABELS: [(&str, &str, &str); 11] = [
     ("gpu_temp", "GPU Temp Limit", "C"),
 ];
 
+/// Maps mainline `lenovo-wmi-other-0` attribute keys to their `legion_laptop` WMI3 sysfs equivalents.
+pub fn wmi_limit_legion_sysfs_name(key: &str) -> Option<&'static str> {
+    match key {
+        "ppt_pl1_spl" => Some("cpu_longterm_powerlimit"),
+        "ppt_pl2_sppt" => Some("cpu_shortterm_powerlimit"),
+        "ppt_pl3_fppt" => Some("cpu_peak_powerlimit"),
+        "ppt_pl1_tau" => Some("cpu_l1_tau"),
+        "ppt_cpu_cl" => Some("cpu_cross_loading_powerlimit"),
+        "cpu_temp" => Some("cpu_temperature_limit"),
+        "gpu_nv_ctgp" => Some("gpu_ctgp_powerlimit"),
+        "gpu_nv_ppab" => Some("gpu_ppab_powerlimit"),
+        "gpu_nv_ac_offset" => Some("gpu_power_target_offset"),
+        "gpu_temp" => Some("gpu_temperature_limit"),
+        _ => None,
+    }
+}
+
+/// Returns true when `legion_laptop` exposes WMI3 powerlimit attributes (`ACCESS_METHOD_WMI3`).
+/// `legion-laptop.c` gates `cpu_temperature_limit`, `cpu_l1_tau`, and `gpu_power_target_offset`
+/// exclusively on `access_method_powerlimits == ACCESS_METHOD_WMI3`.
+pub fn legion_wmi3_powerlimits_available(paths: &SysfsPaths) -> bool {
+    let legion = paths.legion();
+    ["cpu_temperature_limit", "cpu_l1_tau", "gpu_power_target_offset"]
+        .iter()
+        .any(|name| legion.join(name).exists())
+}
+
 pub const PROTECTED_GPU_PROCESSES: [&str; 12] = [
     "kwin_wayland",
     "kwin_x11",
@@ -621,6 +648,8 @@ pub struct WmiLimit {
     pub min_value: i64,
     pub max_value: i64,
     pub step: i64,
+    pub writable: bool,
+    pub backend: &'static str,
 }
 
 pub fn read_wmi_limits(paths: &SysfsPaths) -> Vec<WmiLimit> {
@@ -629,6 +658,8 @@ pub fn read_wmi_limits(paths: &SysfsPaths) -> Vec<WmiLimit> {
     if !wmi_dir.is_dir() {
         return out;
     }
+    let legion_present = paths.legion().exists();
+    let legion_wmi3 = legion_present && legion_wmi3_powerlimits_available(paths);
     for (key, label, unit) in WMI_LIMIT_LABELS {
         let dir = wmi_dir.join(key);
         if !dir.is_dir() {
@@ -638,7 +669,21 @@ pub fn read_wmi_limits(paths: &SysfsPaths) -> Vec<WmiLimit> {
             continue;
         };
         let step = read_int(&dir.join("scalar_increment")).unwrap_or(1).max(1);
-        let current = read_int(&dir.join("current_value"));
+        let wmi_cur = read_int(&dir.join("current_value"));
+        let (current, writable, backend) = if wmi_cur.is_some() {
+            (wmi_cur, true, "lenovo-wmi-other")
+        } else if !legion_present {
+            // Mainline lenovo-wmi-other without legion_laptop: current_value may only read in Custom Mode.
+            (None, true, "lenovo-wmi-other")
+        } else if legion_wmi3
+            && let Some(legion_attr) = wmi_limit_legion_sysfs_name(key)
+            && paths.legion().join(legion_attr).exists()
+        {
+            let cur = read_int(&paths.legion().join(legion_attr)).filter(|v| (*v >= mn) && (*v <= mx));
+            (cur, true, "legion_laptop")
+        } else {
+            (None, false, "unavailable")
+        };
         let default_value = read_int(&dir.join("default_value"))
             .filter(|v| (*v >= mn) && (*v <= mx))
             .unwrap_or(mx);
@@ -651,6 +696,8 @@ pub fn read_wmi_limits(paths: &SysfsPaths) -> Vec<WmiLimit> {
             min_value: mn,
             max_value: mx,
             step,
+            writable,
+            backend,
         });
     }
     out

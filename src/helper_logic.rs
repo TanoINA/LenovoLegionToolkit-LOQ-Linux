@@ -8,7 +8,8 @@ use std::path::Path;
 use crate::hardware::{
     FanCurvePoint, GPU_OC_CORE_MAX, GPU_OC_CORE_MIN, GPU_OC_MEM_MAX, GPU_OC_MEM_MIN,
     GPU_WORKING_MODES, POWER_MODES, SysfsPaths, WMI_LIMIT_LABELS, build_flip_to_start_bytes,
-    find_hwmon, is_dgpu_sleeping, nvml_set_clock_offsets, power_mode_wmi_id, read_int, read_text,
+    find_hwmon, is_dgpu_sleeping, legion_wmi3_powerlimits_available, nvml_set_clock_offsets,
+    power_mode_wmi_id, read_int, read_text, wmi_limit_legion_sysfs_name,
 };
 
 const ALLOWED_TOGGLES: [&str; 4] = ["fn_lock", "camera_power", "touchpad", "winkey"];
@@ -247,13 +248,44 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
                 }
                 validated.push((attr_dir.join("current_value"), val, key));
             }
+            // Write SPPT (PL2) before SPL (PL1) so coupled PL1/PL2 firmware constraints never reject raising both.
+            validated.sort_by_key(|(_, _, k)| match k.as_str() {
+                "ppt_pl2_sppt" => 0,
+                "ppt_pl1_spl" => 1,
+                _ => 2,
+            });
             if read_text(&paths.platform_profile()).as_deref() != Some("custom")
                 && let Err(e) = write_power_mode_sysfs(paths, "custom")
             {
                 return (false, format!("Could not enter custom mode: {e}"));
             }
+            let legion_wmi3 = legion_wmi3_powerlimits_available(paths);
+            let mut used_legion = false;
             for (target, val, key) in &validated {
-                if let Err(e) = write_sysfs(target, &format!("{val}\n")) {
+                let legion_target = wmi_limit_legion_sysfs_name(key)
+                    .map(|name| paths.legion().join(name))
+                    .filter(|p| legion_wmi3 && p.exists());
+                // When legion_laptop holds the Gamezone WMI GUID and exposes WMI3 powerlimits,
+                // prefer its sysfs directly when lenovo-wmi-other cannot read current_value.
+                let prefer_legion = legion_target.is_some() && read_int(target).is_none();
+                let write_res = if prefer_legion {
+                    let lt = legion_target.as_ref().expect("checked is_some");
+                    used_legion = true;
+                    write_sysfs(lt, &format!("{val}\n"))
+                } else {
+                    match write_sysfs(target, &format!("{val}\n")) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            if let Some(ref lt) = legion_target {
+                                used_legion = true;
+                                write_sysfs(lt, &format!("{val}\n"))
+                            } else {
+                                Err(e)
+                            }
+                        }
+                    }
+                };
+                if let Err(e) = write_res {
                     if e.contains("Invalid argument") && paths.legion().exists() {
                         return (
                             false,
@@ -265,7 +297,8 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
                     return (false, format!("Failed to write {key}: {e}"));
                 }
             }
-            (true, format!("Applied {} custom limits", validated.len()))
+            let via = if used_legion { " via legion_laptop WMI3" } else { "" };
+            (true, format!("Applied {} custom limits{via}", validated.len()))
         }
 
         "set-fan-curve" => {
@@ -657,5 +690,51 @@ mod tests {
         write_f(ct.clone(), "Fast [Standard] Long_Life\n");
         assert!(apply_action(&svec(&["set-battery-mode", "conservation"]), &p).0);
         assert_eq!(read_text(&ct).as_deref(), Some("Long_Life"));
+    }
+
+    #[test]
+    fn custom_limits_fall_back_to_legion_wmi3_when_wmi_other_unreadable() {
+        let dir = tempdir().expect("tempdir");
+        let p = SysfsPaths::new(dir.path());
+        write_f(p.legion().join("platform-profile/platform-profile-0/profile"), "balanced\n");
+        write_f(
+            p.legion().join("platform-profile/platform-profile-0/choices"),
+            "low-power balanced performance max-power custom\n",
+        );
+
+        // Expose BIOS bounds via lenovo-wmi-other-0, but omit readable current_value (simulates EINVAL).
+        write_f(p.wmi_other().join("ppt_pl1_spl/min_value"), "50\n");
+        write_f(p.wmi_other().join("ppt_pl1_spl/max_value"), "85\n");
+        write_f(p.wmi_other().join("ppt_pl1_spl/default_value"), "55\n");
+        write_f(p.wmi_other().join("ppt_pl2_sppt/min_value"), "60\n");
+        write_f(p.wmi_other().join("ppt_pl2_sppt/max_value"), "157\n");
+        write_f(p.wmi_other().join("ppt_pl2_sppt/default_value"), "125\n");
+        write_f(p.wmi_other().join("gpu_nv_cpu_boost/min_value"), "0\n");
+        write_f(p.wmi_other().join("gpu_nv_cpu_boost/max_value"), "15\n");
+        write_f(p.wmi_other().join("gpu_nv_cpu_boost/default_value"), "10\n");
+
+        // Before WMI3 is enabled on legion_laptop, zero-valued legacy attrs stay non-writable.
+        write_f(p.legion().join("cpu_longterm_powerlimit"), "0\n");
+        let before = crate::hardware::read_wmi_limits(&p);
+        assert_eq!(before.len(), 3);
+        assert!(before.iter().all(|l| !l.writable && l.current.is_none()));
+
+        // Once ACCESS_METHOD_WMI3 is active, cpu_temperature_limit exists and powerlimit reads real values.
+        write_f(p.legion().join("cpu_temperature_limit"), "97\n");
+        write_f(p.legion().join("cpu_longterm_powerlimit"), "65\n");
+        write_f(p.legion().join("cpu_shortterm_powerlimit"), "120\n");
+        let after = crate::hardware::read_wmi_limits(&p);
+        let pl1 = after.iter().find(|l| l.key == "ppt_pl1_spl").expect("pl1");
+        assert!(pl1.writable);
+        assert_eq!(pl1.backend, "legion_laptop");
+        assert_eq!(pl1.current, Some(65));
+        let boost = after.iter().find(|l| l.key == "gpu_nv_cpu_boost").expect("boost");
+        assert!(!boost.writable);
+
+        let (ok, msg) = apply_action(&svec(&["set-custom-limits", r#"{"ppt_pl1_spl":75,"ppt_pl2_sppt":135}"#]), &p);
+        assert!(ok, "expected ok, got: {msg}");
+        assert!(msg.contains("legion_laptop WMI3"));
+        assert_eq!(read_int(&p.legion().join("cpu_longterm_powerlimit")), Some(75));
+        assert_eq!(read_int(&p.legion().join("cpu_shortterm_powerlimit")), Some(135));
     }
 }
