@@ -9,7 +9,8 @@ use crate::hardware::{
     FanCurvePoint, GPU_OC_CORE_MAX, GPU_OC_CORE_MIN, GPU_OC_MEM_MAX, GPU_OC_MEM_MIN,
     GPU_WORKING_MODES, POWER_MODES, SysfsPaths, WMI_LIMIT_LABELS, build_flip_to_start_bytes,
     find_hwmon, is_dgpu_sleeping, legion_wmi3_powerlimits_available, nvml_set_clock_offsets,
-    power_mode_wmi_id, read_int, read_text, wmi_limit_legion_sysfs_name,
+    power_mode_wmi_id, read_int, read_text, wmi_limit_fallback_bounds,
+    wmi_limit_legion_sysfs_name,
 };
 
 const ALLOWED_TOGGLES: [&str; 4] = ["fn_lock", "camera_power", "touchpad", "winkey"];
@@ -234,13 +235,22 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
             if raw_map.is_empty() {
                 return (false, "Limits map must be a non-empty JSON object".to_owned());
             }
+            let legion_wmi3 = legion_wmi3_powerlimits_available(paths);
             let mut validated = Vec::with_capacity(raw_map.len());
             for (key, val) in raw_map {
                 if !WMI_LIMIT_LABELS.iter().any(|(k, _, _)| *k == key) {
                     return (false, format!("Invalid WMI limit key: {key}"));
                 }
                 let attr_dir = paths.wmi_other().join(&key);
-                let (Some(mn), Some(mx)) = (read_int(&attr_dir.join("min_value")), read_int(&attr_dir.join("max_value"))) else {
+                let legion_attr_path = wmi_limit_legion_sysfs_name(&key)
+                    .map(|name| paths.legion().join(name))
+                    .filter(|p| legion_wmi3 && p.exists());
+                let bounds = match (read_int(&attr_dir.join("min_value")), read_int(&attr_dir.join("max_value"))) {
+                    (Some(mn), Some(mx)) => Some((mn, mx)),
+                    _ if legion_attr_path.is_some() => wmi_limit_fallback_bounds(&key).map(|(mn, mx, _)| (mn, mx)),
+                    _ => None,
+                };
+                let Some((mn, mx)) = bounds else {
                     return (false, format!("WMI attribute '{key}' is not available"));
                 };
                 if !(mn..=mx).contains(&val) {
@@ -259,15 +269,13 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
             {
                 return (false, format!("Could not enter custom mode: {e}"));
             }
-            let legion_wmi3 = legion_wmi3_powerlimits_available(paths);
             let mut used_legion = false;
             for (target, val, key) in &validated {
                 let legion_target = wmi_limit_legion_sysfs_name(key)
                     .map(|name| paths.legion().join(name))
                     .filter(|p| legion_wmi3 && p.exists());
-                // When legion_laptop holds the Gamezone WMI GUID and exposes WMI3 powerlimits,
-                // prefer its sysfs directly when lenovo-wmi-other cannot read current_value.
-                let prefer_legion = legion_target.is_some() && read_int(target).is_none();
+                // Prefer legion_laptop WMI3 directly when lenovo-wmi-other is absent or cannot read current_value.
+                let prefer_legion = legion_target.is_some() && (!target.exists() || read_int(target).is_none());
                 let write_res = if prefer_legion {
                     let lt = legion_target.as_ref().expect("checked is_some");
                     used_legion = true;

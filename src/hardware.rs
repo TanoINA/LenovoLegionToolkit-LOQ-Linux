@@ -81,6 +81,24 @@ pub fn wmi_limit_legion_sysfs_name(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Safe fallback bounds used only when `legion_laptop` WMI3 powerlimits are active
+/// without `lenovo-wmi-other` loaded; `legion_laptop` also clamps writes against BIOS CAPDATA.
+pub fn wmi_limit_fallback_bounds(key: &str) -> Option<(i64, i64, i64)> {
+    match key {
+        "ppt_pl1_spl" => Some((25, 115, 55)),
+        "ppt_pl2_sppt" => Some((35, 175, 115)),
+        "ppt_pl3_fppt" => Some((35, 200, 140)),
+        "ppt_pl1_tau" => Some((1, 160, 56)),
+        "ppt_cpu_cl" => Some((20, 100, 50)),
+        "cpu_temp" => Some((75, 100, 97)),
+        "gpu_nv_ctgp" => Some((35, 140, 85)),
+        "gpu_nv_ppab" => Some((0, 25, 15)),
+        "gpu_nv_ac_offset" => Some((0, 60, 40)),
+        "gpu_temp" => Some((70, 87, 87)),
+        _ => None,
+    }
+}
+
 /// Returns true when `legion_laptop` exposes WMI3 powerlimit attributes (`ACCESS_METHOD_WMI3`).
 /// `legion-laptop.c` gates `cpu_temperature_limit`, `cpu_l1_tau`, and `gpu_power_target_offset`
 /// exclusively on `access_method_powerlimits == ACCESS_METHOD_WMI3`.
@@ -655,38 +673,55 @@ pub struct WmiLimit {
 pub fn read_wmi_limits(paths: &SysfsPaths) -> Vec<WmiLimit> {
     let mut out = Vec::new();
     let wmi_dir = paths.wmi_other();
-    if !wmi_dir.is_dir() {
-        return out;
-    }
+    let has_wmi_dir = wmi_dir.is_dir();
     let legion_present = paths.legion().exists();
     let legion_wmi3 = legion_present && legion_wmi3_powerlimits_available(paths);
+    if !has_wmi_dir && !legion_wmi3 {
+        return out;
+    }
     for (key, label, unit) in WMI_LIMIT_LABELS {
         let dir = wmi_dir.join(key);
-        if !dir.is_dir() {
-            continue;
-        }
-        let (Some(mn), Some(mx)) = (read_int(&dir.join("min_value")), read_int(&dir.join("max_value"))) else {
+        let wmi_bounds = if has_wmi_dir && dir.is_dir() {
+            match (read_int(&dir.join("min_value")), read_int(&dir.join("max_value"))) {
+                (Some(mn), Some(mx)) => Some((mn, mx)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let legion_path = wmi_limit_legion_sysfs_name(key)
+            .map(|name| paths.legion().join(name))
+            .filter(|p| legion_wmi3 && p.exists());
+
+        let (mn, mx, step, default_value) = if let Some((mn, mx)) = wmi_bounds {
+            let step = read_int(&dir.join("scalar_increment")).unwrap_or(1).max(1);
+            let default_value = read_int(&dir.join("default_value"))
+                .filter(|v| (*v >= mn) && (*v <= mx))
+                .unwrap_or(mx);
+            (mn, mx, step, default_value)
+        } else if let Some(ref lp) = legion_path {
+            let Some((mn, mx, fallback_def)) = wmi_limit_fallback_bounds(key) else {
+                continue;
+            };
+            let cur = read_int(lp).filter(|v| (*v >= mn) && (*v <= mx));
+            (mn, mx, 1, cur.unwrap_or(fallback_def))
+        } else {
             continue;
         };
-        let step = read_int(&dir.join("scalar_increment")).unwrap_or(1).max(1);
-        let wmi_cur = read_int(&dir.join("current_value"));
+
+        let wmi_cur = wmi_bounds.and_then(|_| read_int(&dir.join("current_value")));
         let (current, writable, backend) = if wmi_cur.is_some() {
             (wmi_cur, true, "lenovo-wmi-other")
-        } else if !legion_present {
+        } else if !legion_present && wmi_bounds.is_some() {
             // Mainline lenovo-wmi-other without legion_laptop: current_value may only read in Custom Mode.
             (None, true, "lenovo-wmi-other")
-        } else if legion_wmi3
-            && let Some(legion_attr) = wmi_limit_legion_sysfs_name(key)
-            && paths.legion().join(legion_attr).exists()
-        {
-            let cur = read_int(&paths.legion().join(legion_attr)).filter(|v| (*v >= mn) && (*v <= mx));
+        } else if let Some(ref lp) = legion_path {
+            let cur = read_int(lp).filter(|v| (*v >= mn) && (*v <= mx));
             (cur, true, "legion_laptop")
         } else {
             (None, false, "unavailable")
         };
-        let default_value = read_int(&dir.join("default_value"))
-            .filter(|v| (*v >= mn) && (*v <= mx))
-            .unwrap_or(mx);
         out.push(WmiLimit {
             key,
             label,

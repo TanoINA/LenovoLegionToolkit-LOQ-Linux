@@ -397,9 +397,15 @@ impl KernelEventWatcher {
                 // to 'balanced' for ~30ms before writing 'low-power'/'performance') so the daemon
                 // never reacts to an intermediate state and reverts the user's mode.
                 if sysfs_event {
-                    let settle_deadline = Instant::now() + Duration::from_millis(180);
+                    // Trailing-edge debounce: reset the 180ms quiet window whenever another
+                    // sysfs change arrives (up to 650ms total) so back-to-back tuned transitions
+                    // never finish mid-rollback.
+                    let max_deadline = Instant::now() + Duration::from_millis(650);
+                    let mut settle_deadline = Instant::now() + Duration::from_millis(180);
                     loop {
-                        let rem = settle_deadline.saturating_duration_since(Instant::now());
+                        let now = Instant::now();
+                        let eff_deadline = settle_deadline.min(max_deadline);
+                        let rem = eff_deadline.saturating_duration_since(now);
                         if rem.is_zero() || STOP_REQUESTED.load(Ordering::SeqCst) {
                             break;
                         }
@@ -438,10 +444,15 @@ impl KernelEventWatcher {
                         {
                             return WakeReason::Stop;
                         }
+                        let mut saw_sysfs = false;
                         for pfd in &drain_fds[s_start..] {
                             if (pfd.revents & (libc::POLLPRI | libc::POLLERR)) != 0 {
                                 acknowledge_sysfs_fd(pfd.fd);
+                                saw_sysfs = true;
                             }
+                        }
+                        if saw_sysfs {
+                            settle_deadline = Instant::now() + Duration::from_millis(180);
                         }
                     }
                 }
