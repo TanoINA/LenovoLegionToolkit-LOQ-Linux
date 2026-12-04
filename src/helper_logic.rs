@@ -254,6 +254,14 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
             }
             for (target, val, key) in &validated {
                 if let Err(e) = write_sysfs(target, &format!("{val}\n")) {
+                    if e.contains("Invalid argument") && paths.legion().exists() {
+                        return (
+                            false,
+                            format!(
+                                "Kernel rejected {key} (EINVAL): lenovo-wmi-other cannot verify Custom Mode while legion_laptop holds the Gamezone WMI GUID"
+                            ),
+                        );
+                    }
                     return (false, format!("Failed to write {key}: {e}"));
                 }
             }
@@ -366,7 +374,7 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
                 written_indices.push(i);
                 // Allow LOQ EC3 (0xcf02 -> 0xc509 latch on LOQ_CMDR_ADDR bit 4) to settle before next read-modify-write.
                 if is_live {
-                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             }
             (true, format!("Applied {} fan curve updates across {} points", plan.len(), points.len()))
