@@ -194,12 +194,10 @@ struct KernelEventWatcher {
 impl KernelEventWatcher {
     fn new(paths: &SysfsPaths) -> Self {
         // Only register sysfs attributes whose kernel drivers actually invoke sysfs_notify().
-        // Deduplicate canonical paths so legion's platform-profile-0 is watched once.
-        let raw_candidates: [PathBuf; 3] = [
+        // Watch only the active platform_profile path (never hold legacy /sys/firmware/acpi/platform_profile
+        // open unnecessarily, since tuned-ppd's pyinotify tracks IN_OPEN/IN_CLOSE on that legacy file).
+        let raw_candidates: [PathBuf; 2] = [
             paths.platform_profile(),
-            paths
-                .root
-                .join("sys/firmware/acpi/platform_profile"),
             paths
                 .root
                 .join("sys/class/leds/platform::fnlock/brightness_hw_changed"),
@@ -335,13 +333,11 @@ impl KernelEventWatcher {
             }
 
             let mut hw_event = false;
-            let mut sysfs_event = false;
             let mut hotkey_event = false;
             for pfd in &pollfds[sysfs_start..] {
                 if (pfd.revents & (libc::POLLPRI | libc::POLLERR)) != 0 {
                     acknowledge_sysfs_fd(pfd.fd);
                     hw_event = true;
-                    sysfs_event = true;
                 }
             }
 
@@ -379,12 +375,8 @@ impl KernelEventWatcher {
                     if n <= 0 {
                         break;
                     }
-                    let slice = &uevent_buf[..n as usize];
-                    if is_relevant_uevent(slice) {
+                    if is_relevant_uevent(&uevent_buf[..n as usize]) {
                         hw_event = true;
-                        if slice.windows(b"platform-profile".len()).any(|w| w == b"platform-profile") {
-                            sysfs_event = true;
-                        }
                     }
                 }
             }
@@ -393,69 +385,6 @@ impl KernelEventWatcher {
                 return WakeReason::HotkeyEvent;
             }
             if hw_event {
-                // Coalesce transient sysfs transitions (e.g. tuned rolling back platform_profile
-                // to 'balanced' for ~30ms before writing 'low-power'/'performance') so the daemon
-                // never reacts to an intermediate state and reverts the user's mode.
-                if sysfs_event {
-                    // Trailing-edge debounce: reset the 180ms quiet window whenever another
-                    // sysfs change arrives (up to 650ms total) so back-to-back tuned transitions
-                    // never finish mid-rollback.
-                    let max_deadline = Instant::now() + Duration::from_millis(650);
-                    let mut settle_deadline = Instant::now() + Duration::from_millis(180);
-                    loop {
-                        let now = Instant::now();
-                        let eff_deadline = settle_deadline.min(max_deadline);
-                        let rem = eff_deadline.saturating_duration_since(now);
-                        if rem.is_zero() || STOP_REQUESTED.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let mut drain_fds = Vec::with_capacity(1 + self.sysfs_files.len());
-                        let p_idx = if pipe_read_fd >= 0 {
-                            drain_fds.push(libc::pollfd {
-                                fd: pipe_read_fd,
-                                events: libc::POLLIN,
-                                revents: 0,
-                            });
-                            Some(0)
-                        } else {
-                            None
-                        };
-                        let s_start = drain_fds.len();
-                        for file in &self.sysfs_files {
-                            drain_fds.push(libc::pollfd {
-                                fd: file.as_raw_fd(),
-                                events: libc::POLLPRI | libc::POLLERR,
-                                revents: 0,
-                            });
-                        }
-                        // SAFETY: drain_fds holds valid open descriptors for the duration of poll().
-                        let r = unsafe {
-                            libc::poll(
-                                drain_fds.as_mut_ptr(),
-                                drain_fds.len() as libc::nfds_t,
-                                rem.as_millis().min(180) as libc::c_int,
-                            )
-                        };
-                        if r <= 0 {
-                            break;
-                        }
-                        if let Some(i) = p_idx
-                            && (drain_fds[i].revents & libc::POLLIN) != 0
-                        {
-                            return WakeReason::Stop;
-                        }
-                        let mut saw_sysfs = false;
-                        for pfd in &drain_fds[s_start..] {
-                            if (pfd.revents & (libc::POLLPRI | libc::POLLERR)) != 0 {
-                                acknowledge_sysfs_fd(pfd.fd);
-                                saw_sysfs = true;
-                            }
-                        }
-                        if saw_sysfs {
-                            settle_deadline = Instant::now() + Duration::from_millis(180);
-                        }
-                    }
-                }
                 return WakeReason::HardwareEvent;
             }
         }

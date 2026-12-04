@@ -243,17 +243,35 @@ impl AutomationEngine {
         settings: &Settings,
         force_quiet: bool,
     ) {
-        let changed = st.last_mode.as_deref().is_some_and(|prev| prev != cur_mode);
+        let mut effective_mode = cur_mode.to_owned();
+        if !force_quiet
+            && self.paths.root == std::path::Path::new("/")
+            && st.last_mode.as_deref().is_some_and(|prev| prev != effective_mode)
+        {
+            // tuned momentarily rolls back platform_profile to 'balanced' for ~30ms
+            // while transitioning profiles. Re-read after 120ms so no wake source
+            // (sysfs, netlink, or 2s poll) can react to a transient rollback state.
+            std::thread::sleep(Duration::from_millis(120));
+            let (confirmed, _) = read_power_mode(&self.paths);
+            if !confirmed.is_empty() {
+                effective_mode = confirmed;
+            }
+        }
+        let changed = st.last_mode.as_deref().is_some_and(|prev| prev != effective_mode);
         if changed && settings.notify_power_mode {
-            (self.cb.notify)(OsdKind::from_power_mode(cur_mode), power_mode_label(cur_mode), settings);
+            (self.cb.notify)(
+                OsdKind::from_power_mode(&effective_mode),
+                power_mode_label(&effective_mode),
+                settings,
+            );
         }
         if settings.sync_quiet_power_saver
-            && matches!(cur_mode, "low-power" | "balanced" | "performance")
-            && (force_quiet || st.last_mode.as_deref() != Some(cur_mode))
+            && matches!(effective_mode.as_str(), "low-power" | "balanced" | "performance")
+            && (force_quiet || st.last_mode.as_deref() != Some(effective_mode.as_str()))
         {
-            (self.cb.sync_quiet)(cur_mode, true);
+            (self.cb.sync_quiet)(&effective_mode, true);
         }
-        st.last_mode = Some(cur_mode.to_owned());
+        st.last_mode = Some(effective_mode);
     }
 
     fn evaluate_custom_rules(
