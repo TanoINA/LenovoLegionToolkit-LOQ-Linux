@@ -74,6 +74,12 @@ impl LltApp {
                             .iter()
                             .filter_map(|k| self.wmi_values.get(k).map(|&v| (k.clone(), v)))
                             .collect();
+                        let persist_limits = payload.clone();
+                        self.update_settings_on_disk("Saved active custom limits", move |s| {
+                            for (k, v) in persist_limits {
+                                s.custom_limits_active.insert(k, v);
+                            }
+                        });
                         self.run_bg_action(ctx, "Applying custom WMI limits...", move || {
                             let (ok, msg) = set_custom_limits(&payload);
                             ActionOutcome {
@@ -134,12 +140,13 @@ impl LltApp {
 
         ui.add_space(14.0);
         let fan_max = self.fan_max_rpm.max(1);
+        let rpm_cap = if fan_max >= 10_000 { 6000 } else { fan_max };
         section_label(ui, "10-Point Fan Curve");
         ui.add_space(4.0);
         panel_frame().show(ui, |ui| {
             ui.set_width(custom_w);
             ui.label(text_muted(
-                format!("legion_hwmon — PWM 0..255 maps linearly to 0..{fan_max} RPM (LOQ physical peak ~5000 RPM)."),
+                format!("legion_hwmon (EC3) — edit in 100 RPM steps (0..{rpm_cap} RPM); saved and re-applied in Custom Mode."),
                 11.5,
             ));
             ui.add_space(8.0);
@@ -151,26 +158,48 @@ impl LltApp {
                 ui.label(text_semibold("Point", 12.0, TEXT_SECONDARY));
                 ui.label(text_semibold("CPU (°C)", 12.0, TEXT_SECONDARY));
                 ui.label(text_semibold("GPU (°C)", 12.0, TEXT_SECONDARY));
-                ui.label(text_semibold("Fan 1 (PWM / ~RPM)", 12.0, TEXT_SECONDARY));
-                ui.label(text_semibold("Fan 2 (PWM / ~RPM)", 12.0, TEXT_SECONDARY));
+                ui.label(text_semibold("Fan 1 (CPU)", 12.0, TEXT_SECONDARY));
+                ui.label(text_semibold("Fan 2 (GPU)", 12.0, TEXT_SECONDARY));
                 ui.end_row();
 
                 for pt in &mut self.fan_curve {
                     let mut gpu_t = pt.gpu_temp_c.unwrap_or(pt.temp_c);
-                    let rpm1 = (pt.fan1_rpm * fan_max + 127) / 255;
-                    let rpm2 = (pt.fan2_rpm * fan_max + 127) / 255;
+                    let mut rpm1 = fan_pwm_to_rpm(pt.fan1_rpm, fan_max);
+                    let mut rpm2 = fan_pwm_to_rpm(pt.fan2_rpm, fan_max);
                     ui.label(text_mono(format!("#{:02}", pt.index), 12.0, TEXT_MUTED));
-                    ui.add(egui::DragValue::new(&mut pt.temp_c).range(0..=110).suffix("°C"));
+                    if ui.add(egui::DragValue::new(&mut pt.temp_c).range(0..=110).suffix("°C")).changed()
+                        && let Some(h) = pt.temp_hyst_c
+                        && h > pt.temp_c
+                    {
+                        pt.temp_hyst_c = Some(if pt.index == 1 { 0 } else { (pt.temp_c - 6).max(0) });
+                    }
                     if ui.add(egui::DragValue::new(&mut gpu_t).range(0..=110).suffix("°C")).changed() {
                         pt.gpu_temp_c = Some(gpu_t);
+                        if let Some(h) = pt.gpu_temp_hyst_c
+                            && h > gpu_t
+                        {
+                            pt.gpu_temp_hyst_c = Some(if pt.index == 1 { 0 } else { (gpu_t - 6).max(0) });
+                        }
                     }
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut pt.fan1_rpm).range(0..=255).speed(1));
-                        ui.label(text_mono(format!("~{rpm1} RPM"), 11.0, TEXT_MUTED));
+                        if ui
+                            .add(egui::DragValue::new(&mut rpm1).range(0..=rpm_cap).speed(25).suffix(" RPM"))
+                            .changed()
+                        {
+                            let snapped = ((rpm1 + 50) / 100) * 100;
+                            pt.fan1_rpm = fan_rpm_to_pwm(snapped, fan_max);
+                        }
+                        ui.label(text_mono(format!("(PWM {})", pt.fan1_rpm), 10.5, TEXT_MUTED));
                     });
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut pt.fan2_rpm).range(0..=255).speed(1));
-                        ui.label(text_mono(format!("~{rpm2} RPM"), 11.0, TEXT_MUTED));
+                        if ui
+                            .add(egui::DragValue::new(&mut rpm2).range(0..=rpm_cap).speed(25).suffix(" RPM"))
+                            .changed()
+                        {
+                            let snapped = ((rpm2 + 50) / 100) * 100;
+                            pt.fan2_rpm = fan_rpm_to_pwm(snapped, fan_max);
+                        }
+                        ui.label(text_mono(format!("(PWM {})", pt.fan2_rpm), 10.5, TEXT_MUTED));
                     });
                     ui.end_row();
                 }
@@ -180,9 +209,19 @@ impl LltApp {
             ui.horizontal_wrapped(|ui| {
                 if ui.add(primary_button("Apply Fan Curve")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     let pts = self.fan_curve.clone();
-                    self.run_bg_action(ctx, "Applying fan curve...", move || {
+                    let persist_pts = pts.clone();
+                    self.update_settings_on_disk("Saved custom fan curve", move |s| {
+                        s.custom_fan_curve = persist_pts;
+                        s.custom_max_fan = false;
+                    });
+                    self.run_bg_action(ctx, "Applying fan curve to EC...", move || {
                         let (ok, msg) = set_fan_curve(&pts);
-                        ActionOutcome::simple(ok, msg)
+                        ActionOutcome {
+                            ok,
+                            msg,
+                            refresh_custom: true,
+                            ..ActionOutcome::simple(ok, String::new())
+                        }
                     });
                 }
                 if ui.button("Reload from EC").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -199,6 +238,10 @@ impl LltApp {
                     });
                 if ui.button("Reset to Defaults").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     let target_mode = self.fan_reset_mode.clone();
+                    self.update_settings_on_disk("Cleared saved custom fan curve", |s| {
+                        s.custom_fan_curve.clear();
+                        s.custom_max_fan = false;
+                    });
                     self.run_bg_action(ctx, "Resetting fan curve to defaults...", move || {
                         let (ok, msg) = reset_fan_curve_defaults(&target_mode);
                         ActionOutcome {
@@ -271,6 +314,7 @@ impl LltApp {
             });
             if let Some((en, core, mem)) = apply_oc {
                 self.update_settings_on_disk("Saved GPU OC offsets", move |s| {
+                    s.gpu_oc_enabled = en;
                     s.gpu_oc_core_mhz = core;
                     s.gpu_oc_mem_mhz = mem;
                 });
@@ -308,6 +352,9 @@ impl LltApp {
             );
         });
         if mf_changed {
+            self.update_settings_on_disk("Saved Max Fan preference", move |s| {
+                s.custom_max_fan = mf;
+            });
             self.run_bg_action(ctx, "Updating Max Fan...", move || {
                 let (ok, msg) = set_fan_fullspeed(mf);
                 ActionOutcome {

@@ -15,9 +15,10 @@ use std::time::{Duration, Instant, SystemTime};
 use llt_loq::config::{Settings, default_config_path};
 use llt_loq::daemon_logic::{AutomationCallbacks, AutomationEngine, local_now_hhmm};
 use llt_loq::hardware::{
-    DisplayMode, SysfsPaths, read_active_wifi_ssid, read_display_info, read_mic_muted,
-    read_speaker_state, set_battery_mode, set_brightness_percent, set_fan_fullspeed, set_mic_muted,
-    set_power_mode, set_refresh_rate_hz, set_speaker_muted, sync_powerprofilesctl,
+    DisplayMode, SysfsPaths, apply_saved_custom_profile, is_dgpu_sleeping, read_active_wifi_ssid,
+    read_display_info, read_mic_muted, read_power_mode, read_speaker_state, set_battery_mode,
+    set_brightness_percent, set_fan_fullspeed, set_gpu_oc, set_mic_muted, set_power_mode,
+    set_refresh_rate_hz, set_speaker_muted, sync_powerprofilesctl,
 };
 use llt_loq::keyboard_rgb::{
     find_spectrum_hidraw, get_brightness, get_profile, set_brightness, set_profile,
@@ -193,21 +194,28 @@ struct KernelEventWatcher {
 impl KernelEventWatcher {
     fn new(paths: &SysfsPaths) -> Self {
         // Only register sysfs attributes whose kernel drivers actually invoke sysfs_notify().
-        let candidates: [PathBuf; 3] = [
+        // Deduplicate canonical paths so legion's platform-profile-0 is watched once.
+        let raw_candidates: [PathBuf; 3] = [
             paths.platform_profile(),
             paths
                 .root
-                .join("sys/class/platform-profile/platform-profile-0/profile"),
+                .join("sys/firmware/acpi/platform_profile"),
             paths
                 .root
                 .join("sys/class/leds/platform::fnlock/brightness_hw_changed"),
         ];
 
         let mut sysfs_files = Vec::new();
-        for path in candidates {
+        let mut seen = Vec::new();
+        for path in raw_candidates {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.contains(&canon) {
+                continue;
+            }
             if let Ok(file) = File::open(&path) {
                 acknowledge_sysfs_fd(file.as_raw_fd());
                 sysfs_files.push(file);
+                seen.push(canon);
             }
         }
 
@@ -412,6 +420,25 @@ fn wait_interruptible(pipe_read_fd: libc::c_int, timeout_ms: libc::c_int) {
     }
 }
 
+fn reapply_saved_hardware_state(tag: &str) {
+    let paths = SysfsPaths::default();
+    let settings = Settings::load(None);
+    let (cur_mode, _) = read_power_mode(&paths);
+    if cur_mode == "custom" {
+        let notes = apply_saved_custom_profile(&settings);
+        if !notes.is_empty() {
+            eprintln!("[{tag}] custom-profile: {}", notes.join(", "));
+        }
+    }
+    if settings.gpu_oc_enabled
+        && (settings.gpu_oc_core_mhz != 0 || settings.gpu_oc_mem_mhz != 0)
+        && !is_dgpu_sleeping(&paths)
+    {
+        let (ok, msg) = set_gpu_oc(true, settings.gpu_oc_core_mhz, settings.gpu_oc_mem_mhz);
+        eprintln!("[{tag}] gpu-oc: {} ({msg})", if ok { "OK" } else { "ERR" });
+    }
+}
+
 fn watch_login1_resume(
     engine: Arc<AutomationEngine>,
     child_holder: Arc<Mutex<Option<Child>>>,
@@ -455,6 +482,7 @@ fn watch_login1_resume(
             for msg in engine.apply_current_state("resume", true) {
                 eprintln!("{msg}");
             }
+            reapply_saved_hardware_state("resume");
         }
     }
 }
@@ -559,6 +587,7 @@ fn main() {
     for msg in engine.apply_current_state("startup", true) {
         eprintln!("{msg}");
     }
+    reapply_saved_hardware_state("startup");
 
     let child_holder: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let resume_engine = Arc::clone(&engine);

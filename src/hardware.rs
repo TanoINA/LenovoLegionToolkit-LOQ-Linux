@@ -96,11 +96,37 @@ impl SysfsPaths {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
+    fn resolve_platform_profile_attr(&self, attr: &str, legacy: &str) -> PathBuf {
+        // Linux 6.14+ rejects "custom" on legacy /sys/firmware/acpi/platform_profile (-EINVAL).
+        // Match LenovoLegionLinux by preferring legion-laptop's own platform-profile class device.
+        let search_dirs = [
+            self.legion().join("platform-profile"),
+            self.root.join("sys/class/platform-profile"),
+        ];
+        for base in search_dirs {
+            if let Ok(entries) = fs::read_dir(&base) {
+                let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+                sort_by_numeric_suffix(&mut dirs);
+                for d in dirs {
+                    if d.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("platform-profile-"))
+                    {
+                        let candidate = d.join(attr);
+                        if candidate.exists() {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+        self.root.join(legacy)
+    }
     pub fn platform_profile(&self) -> PathBuf {
-        self.root.join("sys/firmware/acpi/platform_profile")
+        self.resolve_platform_profile_attr("profile", "sys/firmware/acpi/platform_profile")
     }
     pub fn platform_profile_choices(&self) -> PathBuf {
-        self.root.join("sys/firmware/acpi/platform_profile_choices")
+        self.resolve_platform_profile_attr("choices", "sys/firmware/acpi/platform_profile_choices")
     }
     pub fn legion(&self) -> PathBuf {
         self.root.join("sys/bus/platform/drivers/legion/legion")
@@ -302,9 +328,16 @@ pub fn read_battery(paths: &SysfsPaths) -> BatteryInfo {
         _ => None,
     };
 
+    let charge_types = bat_dir.as_ref().and_then(|d| read_text(&d.join("charge_types")));
     let cons = read_int(&paths.legion().join("battery_conservation"))
-        .or_else(|| read_int(&paths.ideapad().join("conservation_mode")));
-    let rapid = read_int(&paths.legion().join("rapidcharge"));
+        .map(|v| v == 1)
+        .or_else(|| charge_types.as_deref().map(|ct| ct.contains("[Long_Life]")))
+        .or_else(|| read_int(&paths.ideapad().join("conservation_mode")).map(|v| v == 1))
+        .unwrap_or(false);
+    let rapid = read_int(&paths.legion().join("rapidcharge"))
+        .map(|v| v == 1)
+        .or_else(|| charge_types.as_deref().map(|ct| ct.contains("[Fast]")))
+        .unwrap_or(false);
 
     BatteryInfo {
         percent: bat_dir.as_ref().and_then(|d| read_int(&d.join("capacity"))),
@@ -317,8 +350,8 @@ pub fn read_battery(paths: &SysfsPaths) -> BatteryInfo {
         energy_design_wh: e_design.map(|v| (v as f64) / 1_000_000.0),
         health_percent,
         cycle_count: bat_dir.as_ref().and_then(|d| read_int(&d.join("cycle_count"))),
-        conservation_mode: cons == Some(1),
-        rapid_charge: rapid == Some(1),
+        conservation_mode: cons,
+        rapid_charge: rapid,
     }
 }
 
@@ -628,9 +661,27 @@ pub struct FanCurvePoint {
     pub index: u8,
     pub temp_c: i64,
     #[serde(default)]
+    pub temp_hyst_c: Option<i64>,
+    #[serde(default)]
     pub gpu_temp_c: Option<i64>,
+    #[serde(default)]
+    pub gpu_temp_hyst_c: Option<i64>,
     pub fan1_rpm: i64,
     pub fan2_rpm: i64,
+}
+
+/// Converts legion_laptop hwmon PWM (0..=255) to exact 100-RPM steps matching `legion-laptop.c` & `legion.py`.
+pub fn fan_pwm_to_rpm(pwm: i64, fan_max_rpm: i64) -> i64 {
+    let max_rpm = fan_max_rpm.max(1);
+    let p = pwm.clamp(0, 255);
+    ((p * max_rpm + (100 * 255) - 1) / (100 * 255)) * 100
+}
+
+/// Converts desired RPM (100-RPM steps) to legion_laptop hwmon PWM (0..=255) matching `legion.py`.
+pub fn fan_rpm_to_pwm(rpm: i64, fan_max_rpm: i64) -> i64 {
+    let max_rpm = fan_max_rpm.max(1);
+    let r = rpm.clamp(0, max_rpm);
+    (((r / 100) * (100 * 255)) / max_rpm).clamp(0, 255)
 }
 
 pub fn read_fan_max_rpm(paths: &SysfsPaths) -> i64 {
@@ -654,11 +705,15 @@ pub fn read_fan_curve(paths: &SysfsPaths) -> Vec<FanCurvePoint> {
         ) else {
             continue;
         };
+        let temp_hyst_c = read_int(&legion_hw.join(format!("pwm1_auto_point{i}_temp_hyst")));
         let gpu_t = read_int(&legion_hw.join(format!("pwm2_auto_point{i}_temp")));
+        let gpu_hyst = read_int(&legion_hw.join(format!("pwm2_auto_point{i}_temp_hyst")));
         pts.push(FanCurvePoint {
             index: i,
             temp_c: t,
+            temp_hyst_c,
             gpu_temp_c: gpu_t,
+            gpu_temp_hyst_c: gpu_hyst,
             fan1_rpm: f1,
             fan2_rpm: f2,
         });
@@ -1946,10 +2001,29 @@ pub fn turn_off_screen() -> (bool, String) {
     }
 }
 
-pub fn sync_powerprofilesctl(power_mode: &str, sync_quiet: bool) {
-    if !sync_quiet || power_mode != "low-power" {
-        return;
+fn read_ppd_active_profile() -> Option<String> {
+    let out = Command::new("busctl")
+        .args([
+            "get-property",
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+            "ActiveProfile",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let trimmed = raw.trim();
+    trimmed
+        .split('"')
+        .nth(1)
+        .map(str::to_owned)
+}
+
+fn set_ppd_profile(ppd_profile: &str) {
     // Fedora 45+ ships tuned-ppd over UPower D-Bus without the powerprofilesctl CLI.
     let dbus_ok = Command::new("busctl")
         .args([
@@ -1959,13 +2033,48 @@ pub fn sync_powerprofilesctl(power_mode: &str, sync_quiet: bool) {
             "org.freedesktop.UPower.PowerProfiles",
             "ActiveProfile",
             "s",
-            "power-saver",
+            ppd_profile,
         ])
         .output()
         .is_ok_and(|o| o.status.success());
     if !dbus_ok {
-        let _ = Command::new("powerprofilesctl").args(["set", "power-saver"]).output();
+        let _ = Command::new("powerprofilesctl").args(["set", ppd_profile]).output();
     }
+}
+
+/// Syncs tuned-ppd / power-profiles-daemon for the 3 standard ACPI profiles so CPU governor/EPP
+/// stays aligned with hardware mode. Never writes PPD *after* `custom` or `max-power`, because
+/// tuned's `[acpi] platform_profile=...` hook would overwrite those Lenovo-only modes.
+pub fn sync_powerprofilesctl(power_mode: &str, sync_enabled: bool) {
+    if !sync_enabled {
+        return;
+    }
+    let target = match power_mode {
+        "low-power" => "power-saver",
+        "balanced" => "balanced",
+        "performance" => "performance",
+        _ => return,
+    };
+    if read_ppd_active_profile().as_deref() == Some(target) {
+        return;
+    }
+    set_ppd_profile(target);
+}
+
+pub fn apply_saved_custom_profile(settings: &crate::config::Settings) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !settings.custom_limits_active.is_empty() {
+        let (ok, msg) = set_custom_limits(&settings.custom_limits_active);
+        notes.push(format!("limits:{}", if ok { "OK" } else { &msg }));
+    }
+    if settings.custom_max_fan {
+        let (ok, msg) = set_fan_fullspeed(true);
+        notes.push(format!("max_fan:{}", if ok { "OK" } else { &msg }));
+    } else if !settings.custom_fan_curve.is_empty() {
+        let (ok, msg) = set_fan_curve(&settings.custom_fan_curve);
+        notes.push(format!("fan_curve:{}", if ok { "OK" } else { &msg }));
+    }
+    notes
 }
 
 pub fn call_helper(args: &[&str]) -> (bool, String) {
@@ -2003,9 +2112,25 @@ pub fn call_helper(args: &[&str]) -> (bool, String) {
 }
 
 pub fn set_power_mode(mode: &str, sync_quiet: bool) -> (bool, String) {
-    let (ok, msg) = call_helper(&["set-power-mode", mode]);
+    // If leaving tuned-ppd power-saver (which sets boost=0) directly into Custom/Extreme,
+    // lift PPD to balanced first so CPU boost is restored BEFORE writing Custom/Extreme to EC.
+    if sync_quiet
+        && matches!(mode, "custom" | "max-power")
+        && read_ppd_active_profile().as_deref() == Some("power-saver")
+    {
+        set_ppd_profile("balanced");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    let (ok, mut msg) = call_helper(&["set-power-mode", mode]);
     if ok {
         sync_powerprofilesctl(mode, sync_quiet);
+        if mode == "custom" {
+            let settings = crate::config::Settings::load(None);
+            let applied = apply_saved_custom_profile(&settings);
+            if !applied.is_empty() {
+                msg.push_str(&format!(" ({})", applied.join(", ")));
+            }
+        }
     }
     (ok, msg)
 }
@@ -2274,5 +2399,11 @@ mod tests {
         write_file(p.power_supply().join("BAT0/voltage_now"), "12000000\n");
         let bat = read_battery(&p);
         assert_eq!(bat.power_w, Some(-18.0));
+
+        // Exact fan PWM <-> RPM roundtrip matching legion-laptop.c FAN_SPEED_UNIT_RPM_HUNDRED (10000 max)
+        for rpm in [0, 1100, 2000, 3300, 3600, 5000, 5500] {
+            let pwm = fan_rpm_to_pwm(rpm, 10_000);
+            assert_eq!(fan_pwm_to_rpm(pwm, 10_000), rpm);
+        }
     }
 }

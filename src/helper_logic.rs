@@ -60,6 +60,39 @@ fn write_sysfs(path: &Path, val: &str) -> Result<(), String> {
     fs::write(path, val).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn write_power_mode_sysfs(paths: &SysfsPaths, mode: &str) -> Result<(), String> {
+    let profile_path = paths.platform_profile();
+    match write_sysfs(&profile_path, &format!("{mode}\n")) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // Fallback to legion-laptop's numeric `powermode` sysfs if legacy platform_profile rejects custom/max-power.
+            let pm_path = paths.legion().join("powermode");
+            if pm_path.exists()
+                && let Some(wmi_id) = power_mode_wmi_id(mode)
+            {
+                write_sysfs(&pm_path, &format!("{wmi_id}\n")).map_err(|e| format!("{first_err}; fallback {e}"))
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+fn find_battery_charge_types(paths: &SysfsPaths) -> Option<std::path::PathBuf> {
+    let entries = fs::read_dir(paths.power_supply()).ok()?;
+    let mut dirs: Vec<std::path::PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    dirs.sort();
+    for d in dirs {
+        if read_text(&d.join("type")).as_deref() == Some("Battery") {
+            let ct = d.join("charge_types");
+            if ct.exists() {
+                return Some(ct);
+            }
+        }
+    }
+    None
+}
+
 pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
     let Some(action) = argv.first().map(String::as_str) else {
         return (false, "Missing action".to_owned());
@@ -78,7 +111,7 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
             if !choices.is_empty() && !choices.contains(&mode) {
                 return (false, format!("Power mode '{mode}' not supported by kernel ({})", choices.join(", ")));
             }
-            match write_sysfs(&paths.platform_profile(), &format!("{mode}\n")) {
+            match write_power_mode_sysfs(paths, mode) {
                 Ok(()) => (true, format!("Power mode set to {mode}")),
                 Err(e) => (false, format!("Failed to set power mode: {e}")),
             }
@@ -91,11 +124,27 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
             if !ALLOWED_BATTERY_MODES.contains(&mode) {
                 return (false, format!("Invalid battery mode; expected one of {}", ALLOWED_BATTERY_MODES.join(", ")));
             }
-            let mut cons_path = paths.legion().join("battery_conservation");
-            if !cons_path.exists() {
-                cons_path = paths.ideapad().join("conservation_mode");
-            }
+            let legion_cons = paths.legion().join("battery_conservation");
             let rapid_path = paths.legion().join("rapidcharge");
+            if !legion_cons.exists()
+                && !rapid_path.exists()
+                && let Some(ct_path) = find_battery_charge_types(paths)
+            {
+                let ct_val = match mode {
+                    "conservation" => "Long_Life\n",
+                    "rapid" => "Fast\n",
+                    _ => "Standard\n",
+                };
+                return match write_sysfs(&ct_path, ct_val) {
+                    Ok(()) => (true, format!("Battery mode set to {mode}")),
+                    Err(e) => (false, format!("Failed to set battery mode: {e}")),
+                };
+            }
+            let cons_path = if legion_cons.exists() {
+                legion_cons
+            } else {
+                paths.ideapad().join("conservation_mode")
+            };
 
             // Mutual exclusion: disable conflicting mode first.
             let res = match mode {
@@ -199,7 +248,7 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
                 validated.push((attr_dir.join("current_value"), val, key));
             }
             if read_text(&paths.platform_profile()).as_deref() != Some("custom")
-                && let Err(e) = write_sysfs(&paths.platform_profile(), "custom\n")
+                && let Err(e) = write_power_mode_sysfs(paths, "custom")
             {
                 return (false, format!("Could not enter custom mode: {e}"));
             }
@@ -230,38 +279,97 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
                 if !(1..=10).contains(&pt.index) || !(0..=110).contains(&pt.temp_c) || !(0..=110).contains(&gpu_t) {
                     return (false, format!("Point {} out of safe bounds", pt.index));
                 }
+                if let Some(h) = pt.temp_hyst_c
+                    && !(0..=110).contains(&h)
+                {
+                    return (false, format!("CPU hysteresis out of safe bounds at point {}", pt.index));
+                }
+                if let Some(h) = pt.gpu_temp_hyst_c
+                    && !(0..=110).contains(&h)
+                {
+                    return (false, format!("GPU hysteresis out of safe bounds at point {}", pt.index));
+                }
                 // Linux hwmon pwm*_auto_point*_pwm strictly accepts 0..=255 in legion_laptop.
                 if !(0..=255).contains(&pt.fan1_rpm) || !(0..=255).contains(&pt.fan2_rpm) {
                     return (false, format!("Fan PWM out of safe bounds [0, 255] at point {}", pt.index));
                 }
             }
             if read_text(&paths.platform_profile()).as_deref() != Some("custom")
-                && let Err(e) = write_sysfs(&paths.platform_profile(), "custom\n")
+                && let Err(e) = write_power_mode_sysfs(paths, "custom")
             {
                 return (false, format!("Could not enter custom mode for fan curve: {e}"));
             }
-            let mut written = 0usize;
-            let mut warnings = Vec::new();
+
+            // Build validated write plan including temp hysteresis (keeping min <= max) and skipping unchanged values.
+            let mut plan: Vec<(std::path::PathBuf, i64)> = Vec::new();
+            let mut push_if_changed = |path: std::path::PathBuf, target_val: i64, required: bool| {
+                if !required && !path.exists() {
+                    return;
+                }
+                if read_int(&path) != Some(target_val) {
+                    plan.push((path, target_val));
+                }
+            };
             for pt in &points {
                 let idx = pt.index;
                 let gpu_t = pt.gpu_temp_c.unwrap_or(pt.temp_c);
-                let res = write_sysfs(&legion_hw.join(format!("pwm1_auto_point{idx}_temp")), &format!("{}\n", pt.temp_c))
-                    .and_then(|()| write_sysfs(&legion_hw.join(format!("pwm2_auto_point{idx}_temp")), &format!("{gpu_t}\n")))
-                    .and_then(|()| write_sysfs(&legion_hw.join(format!("pwm1_auto_point{idx}_pwm")), &format!("{}\n", pt.fan1_rpm)))
-                    .and_then(|()| write_sysfs(&legion_hw.join(format!("pwm2_auto_point{idx}_pwm")), &format!("{}\n", pt.fan2_rpm)));
-                match res {
-                    Ok(()) => written += 1,
-                    Err(e) => warnings.push(format!("pt{idx}:{e}")),
+                let cpu_hyst_path = legion_hw.join(format!("pwm1_auto_point{idx}_temp_hyst"));
+                let gpu_hyst_path = legion_hw.join(format!("pwm2_auto_point{idx}_temp_hyst"));
+
+                let cpu_hyst = match pt.temp_hyst_c {
+                    Some(h) => Some(h.clamp(0, pt.temp_c)),
+                    None if cpu_hyst_path.exists() => read_int(&cpu_hyst_path).and_then(|cur| {
+                        (cur > pt.temp_c).then(|| if idx == 1 { 0 } else { (pt.temp_c - 6).max(0) })
+                    }),
+                    None => None,
+                };
+                let gpu_hyst = match pt.gpu_temp_hyst_c {
+                    Some(h) => Some(h.clamp(0, gpu_t)),
+                    None if gpu_hyst_path.exists() => read_int(&gpu_hyst_path).and_then(|cur| {
+                        (cur > gpu_t).then(|| if idx == 1 { 0 } else { (gpu_t - 6).max(0) })
+                    }),
+                    None => None,
+                };
+
+                push_if_changed(legion_hw.join(format!("pwm1_auto_point{idx}_temp")), pt.temp_c, true);
+                if let Some(h) = cpu_hyst {
+                    push_if_changed(cpu_hyst_path, h, false);
+                }
+                push_if_changed(legion_hw.join(format!("pwm2_auto_point{idx}_temp")), gpu_t, true);
+                if let Some(h) = gpu_hyst {
+                    push_if_changed(gpu_hyst_path, h, false);
+                }
+                push_if_changed(legion_hw.join(format!("pwm1_auto_point{idx}_pwm")), pt.fan1_rpm, true);
+                push_if_changed(legion_hw.join(format!("pwm2_auto_point{idx}_pwm")), pt.fan2_rpm, true);
+            }
+
+            if plan.is_empty() {
+                return (true, format!("Fan curve already active ({} points)", points.len()));
+            }
+
+            // Snapshot every file before writing so a mid-curve failure rolls back cleanly like legion.py.
+            let snapshots: Vec<(std::path::PathBuf, Option<String>)> = plan
+                .iter()
+                .map(|(p, _)| (p.clone(), read_text(p)))
+                .collect();
+            let is_live = paths.root == Path::new("/");
+            let mut written_indices: Vec<usize> = Vec::with_capacity(plan.len());
+            for (i, (target, val)) in plan.iter().enumerate() {
+                if let Err(e) = write_sysfs(target, &format!("{val}\n")) {
+                    for &wi in written_indices.iter().rev() {
+                        if let Some(ref prev) = snapshots[wi].1 {
+                            let _ = write_sysfs(&snapshots[wi].0, &format!("{prev}\n"));
+                        }
+                    }
+                    return (false, format!("Failed writing fan curve ({e}); restored previous values"));
+                }
+                written_indices.push(i);
+                // Allow LOQ EC3 (0xcf02 -> 0xc509 latch on LOQ_CMDR_ADDR bit 4) to settle before next read-modify-write.
+                if is_live {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
                 }
             }
-            if written == 0 {
-                return (false, format!("Failed writing fan curve: {}", warnings.join("; ")));
-            }
-            let mut msg = format!("Applied {written} fan curve points");
-            if !warnings.is_empty() {
-                msg.push_str(&format!(" (skipped: {})", warnings.join(", ")));
-            }
-            (true, msg)
+            (true, format!("Applied {} fan curve updates across {} points", plan.len(), points.len()))
         }
 
         "reset-fan-curve" => {
@@ -276,7 +384,7 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
                 return (false, "Firmware fan curve defaults not supported on this hardware".to_owned());
             }
             if read_text(&paths.platform_profile()).as_deref() == Some("max-power")
-                && let Err(e) = write_sysfs(&paths.platform_profile(), "custom\n")
+                && let Err(e) = write_power_mode_sysfs(paths, "custom")
             {
                 return (false, format!("Could not leave Extreme mode before resetting fan curve: {e}"));
             }
@@ -301,7 +409,7 @@ pub fn apply_action(argv: &[String], paths: &SysfsPaths) -> (bool, String) {
                 return (true, "Max Fan already inactive outside Custom Mode".to_owned());
             }
             if val == "1" && cur_mode.as_deref() != Some("custom") {
-                if let Err(e) = write_sysfs(&paths.platform_profile(), "custom\n") {
+                if let Err(e) = write_power_mode_sysfs(paths, "custom") {
                     return (false, format!("Could not enter custom mode for Max Fan: {e}"));
                 }
                 if read_text(&paths.platform_profile()).as_deref() != Some("custom") {
@@ -502,5 +610,44 @@ mod tests {
         assert!(!apply_action(&svec(&["set-gpu-oc", "1", "999", "0"]), &p).0);
         assert!(apply_action(&svec(&["set-gpu-oc", "0"]), &p).0);
         assert_eq!(read_text(&p.legion().join("gpu_oc")).as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn prefers_class_platform_profile_clamps_hysteresis_and_supports_charge_types() {
+        let dir = tempdir().expect("tempdir");
+        let p = SysfsPaths::new(dir.path());
+
+        // Legacy path + legion class path both exist: class path must win (Linux 6.14+ custom mode fix).
+        let legacy = dir.path().join("sys/firmware/acpi/platform_profile");
+        let class_prof = p.legion().join("platform-profile/platform-profile-0/profile");
+        let class_choices = p.legion().join("platform-profile/platform-profile-0/choices");
+        write_f(legacy.clone(), "balanced\n");
+        write_f(class_prof.clone(), "balanced\n");
+        write_f(class_choices, "low-power balanced performance max-power custom\n");
+        assert_eq!(p.platform_profile(), class_prof);
+
+        assert!(apply_action(&svec(&["set-power-mode", "custom"]), &p).0);
+        assert_eq!(read_text(&class_prof).as_deref(), Some("custom"));
+        assert_eq!(read_text(&legacy).as_deref(), Some("balanced"));
+
+        // Fan curve must lower existing temp_hyst when temp drops below it (min <= max EC invariant).
+        write_f(p.hwmon().join("hwmon1/name"), "legion_hwmon\n");
+        write_f(p.hwmon().join("hwmon1/pwm1_auto_point5_temp"), "66\n");
+        write_f(p.hwmon().join("hwmon1/pwm1_auto_point5_temp_hyst"), "58\n");
+        write_f(p.hwmon().join("hwmon1/pwm2_auto_point5_temp"), "66\n");
+        write_f(p.hwmon().join("hwmon1/pwm2_auto_point5_temp_hyst"), "58\n");
+        write_f(p.hwmon().join("hwmon1/pwm1_auto_point5_pwm"), "48\n");
+        write_f(p.hwmon().join("hwmon1/pwm2_auto_point5_pwm"), "56\n");
+        let lowered = r#"[{"index":5,"temp_c":52,"gpu_temp_c":50,"fan1_rpm":84,"fan2_rpm":91}]"#;
+        assert!(apply_action(&svec(&["set-fan-curve", lowered]), &p).0);
+        assert_eq!(read_int(&p.hwmon().join("hwmon1/pwm1_auto_point5_temp_hyst")), Some(46));
+        assert_eq!(read_int(&p.hwmon().join("hwmon1/pwm2_auto_point5_temp_hyst")), Some(44));
+
+        // Battery charge_types fallback when legion conservation/rapidcharge are absent.
+        let ct = p.power_supply().join("BAT1/charge_types");
+        write_f(p.power_supply().join("BAT1/type"), "Battery\n");
+        write_f(ct.clone(), "Fast [Standard] Long_Life\n");
+        assert!(apply_action(&svec(&["set-battery-mode", "conservation"]), &p).0);
+        assert_eq!(read_text(&ct).as_deref(), Some("Long_Life"));
     }
 }

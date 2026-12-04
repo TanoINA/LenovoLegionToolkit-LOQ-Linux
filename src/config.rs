@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hardware::FanCurvePoint;
 use crate::keyboard_rgb::SpectrumEffectLayer;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,8 +131,12 @@ pub struct Settings {
     pub notify_power_mode: bool,
     pub osd_position: OsdPosition,
     pub osd_duration_ms: u32,
+    pub gpu_oc_enabled: bool,
     pub gpu_oc_core_mhz: i32,
     pub gpu_oc_mem_mhz: i32,
+    pub custom_limits_active: BTreeMap<String, i64>,
+    pub custom_fan_curve: Vec<FanCurvePoint>,
+    pub custom_max_fan: bool,
     pub custom_presets: BTreeMap<String, BTreeMap<String, i64>>,
     pub rules: Vec<AutomationRule>,
 }
@@ -151,8 +156,12 @@ impl Default for Settings {
             notify_power_mode: true,
             osd_position: OsdPosition::BottomCenter,
             osd_duration_ms: 2000,
+            gpu_oc_enabled: false,
             gpu_oc_core_mhz: 0,
             gpu_oc_mem_mhz: 0,
+            custom_limits_active: BTreeMap::new(),
+            custom_fan_curve: Vec::new(),
+            custom_max_fan: false,
             custom_presets: BTreeMap::new(),
             rules: Vec::new(),
         }

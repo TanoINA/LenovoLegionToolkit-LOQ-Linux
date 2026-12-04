@@ -232,6 +232,7 @@ fn main() -> ExitCode {
                 let res = set_gpu_oc(false, 0, 0);
                 if res.0 {
                     let mut s = Settings::load(None);
+                    s.gpu_oc_enabled = false;
                     s.gpu_oc_core_mhz = 0;
                     s.gpu_oc_mem_mhz = 0;
                     let _ = s.save(None);
@@ -256,6 +257,7 @@ fn main() -> ExitCode {
                 let res = set_gpu_oc(true, core, mem);
                 if res.0 {
                     let mut s = Settings::load(None);
+                    s.gpu_oc_enabled = true;
                     s.gpu_oc_core_mhz = core;
                     s.gpu_oc_mem_mhz = mem;
                     let _ = s.save(None);

@@ -208,8 +208,8 @@ impl LltApp {
                     ui,
                     gw,
                     Some("sliders"),
-                    "Quiet Power Saver Sync",
-                    "Sync Fedora tuned-ppd to power-saver on Quiet",
+                    "Sync tuned-ppd Power Profile",
+                    "Keep Fedora tuned-ppd aligned with Quiet, Balance, and Performance",
                     50.0,
                     |ui| {
                         if toggle_switch(ui, &mut self.settings.sync_quiet_power_saver).changed() {

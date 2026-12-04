@@ -12,7 +12,7 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2,
 };
 
-use crate::hardware::FanCurvePoint;
+use crate::hardware::{FanCurvePoint, fan_pwm_to_rpm};
 use crate::keyboard_rgb::ZONE_24_KEYCODES;
 
 // ---------------------------------------------------------------------------
@@ -744,11 +744,23 @@ pub fn fan_curve_chart(ui: &mut Ui, points: &[FanCurvePoint], fan_max_rpm: i64) 
 
     let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x2C, 0x30));
     let max_rpm = fan_max_rpm.max(1);
+    let peak_rpm = points
+        .iter()
+        .flat_map(|pt| [fan_pwm_to_rpm(pt.fan1_rpm, max_rpm), fan_pwm_to_rpm(pt.fan2_rpm, max_rpm)])
+        .max()
+        .unwrap_or(0);
+    // legion_laptop reports 10000 RPM ceiling for 100-RPM scaling while LOQ fans peak ~5500 RPM;
+    // keep the Y-axis zoomed to 6.0k RPM unless a point actually exceeds 6000 RPM.
+    let display_max = if max_rpm >= 10_000 && peak_rpm <= 6000 {
+        6000
+    } else {
+        max_rpm
+    };
     for step in 0..=4 {
         let frac = step as f32 / 4.0;
         let y = plot.bottom() - frac * plot.height();
         p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], grid_stroke);
-        let rpm_lbl = ((max_rpm as f32) * frac).round() as i64;
+        let rpm_lbl = ((display_max as f32) * frac).round() as i64;
         let lbl = if rpm_lbl == 0 {
             "0".to_owned()
         } else {
@@ -808,7 +820,8 @@ pub fn fan_curve_chart(ui: &mut Ui, points: &[FanCurvePoint], fan_max_rpm: i64) 
 
     let to_pos = |temp: i64, pwm: i64| -> Pos2 {
         let tx = (temp.clamp(0, 110) as f32) / 110.0;
-        let ty = (pwm.clamp(0, 255) as f32) / 255.0;
+        let rpm = fan_pwm_to_rpm(pwm, max_rpm);
+        let ty = ((rpm as f32) / (display_max as f32)).clamp(0.0, 1.0);
         Pos2::new(plot.left() + tx * plot.width(), plot.bottom() - ty * plot.height())
     };
 

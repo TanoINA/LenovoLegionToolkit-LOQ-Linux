@@ -248,8 +248,8 @@ impl AutomationEngine {
             (self.cb.notify)(OsdKind::from_power_mode(cur_mode), power_mode_label(cur_mode), settings);
         }
         if settings.sync_quiet_power_saver
-            && cur_mode == "low-power"
-            && (force_quiet || st.last_mode.as_deref() != Some("low-power"))
+            && matches!(cur_mode, "low-power" | "balanced" | "performance")
+            && (force_quiet || st.last_mode.as_deref() != Some(cur_mode))
         {
             (self.cb.sync_quiet)(cur_mode, true);
         }
